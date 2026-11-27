@@ -1,0 +1,13 @@
+{
+    "name":  "auto-cut-video",
+    "version":  "0.1.0-beta",
+    "description":  "Auto Cut Video with AI",
+    "author":  "AutoCut AI Team",
+    "main":  "src/main/main.js",
+    "type":  "module",
+    "dependencies":  {
+                         "lucide-react":  "^0.468.0",
+                         "react":  "^18.3.1",
+                         "react-dom":  "^18.3.1"
+                     }
+}

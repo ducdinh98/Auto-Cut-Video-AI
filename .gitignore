@@ -1,0 +1,23 @@
+# Dependencies & Build Outputs
+node_modules/
+release/
+*.asar
+
+# Bundled Heavy Runtimes & Binaries
+python_runtime/
+models/
+bin/
+*.bin
+*.exe
+
+# Python Caches & Backups
+__pycache__/
+*.pyc
+*.pyo
+*.backup
+*.orig_bak
+
+# Local Caches & Secrets
+.cache/
+.env
+*.log
