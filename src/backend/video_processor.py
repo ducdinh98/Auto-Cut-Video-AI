@@ -4,6 +4,10 @@ import subprocess
 import shutil
 import winreg
 import re
+import uuid
+
+from cache_utils import get_autocut_cache_dir, compute_file_fingerprint
+from hardware_dispatcher import probe_working_gpu_encoders, get_optimal_runtime_config
 
 def resolve_ffmpeg():
     """Tự động tìm kiếm và cấu hình đường dẫn FFmpeg trong PATH."""
@@ -78,12 +82,18 @@ class VideoProcessor:
         return self.ffmpeg_path is not None
 
     def detect_gpu_encoders(self):
-        """Kiểm tra xem FFmpeg hỗ trợ những bộ mã hóa GPU nào."""
+        """Kiểm tra thực tế bộ mã hóa GPU nào hoạt động trên máy hiện tại (NVENC / QSV / AMF)."""
         if not self.check_ffmpeg():
             return []
 
         try:
-            # Chạy ffmpeg -encoders
+            probe_res = probe_working_gpu_encoders(ffmpeg_path=self.ffmpeg_path)
+            if isinstance(probe_res, dict) and "gpus" in probe_res:
+                return probe_res["gpus"]
+        except Exception:
+            pass
+
+        try:
             result = subprocess.run(
                 [self.ffmpeg_path, "-encoders"],
                 stdout=subprocess.PIPE,
@@ -92,13 +102,12 @@ class VideoProcessor:
                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
             )
             output = result.stdout
-            
             gpus = []
-            if "nvenc" in output or "h264_nvenc" in output:
+            if "h264_nvenc" in output:
                 gpus.append("nvidia")
-            if "qsv" in output or "h264_qsv" in output:
+            if "h264_qsv" in output:
                 gpus.append("intel")
-            if "amf" in output or "h264_amf" in output:
+            if "h264_amf" in output:
                 gpus.append("amd")
             return gpus
         except Exception:
@@ -110,22 +119,14 @@ class VideoProcessor:
         Tự động tận dụng phần cứng GPU (NVIDIA NVENC, Intel QSV, AMD AMF) hoặc fallback sang CPU.
         Đảm bảo phát mượt mà trên UI Electron không bị giật lag với video 4K/60fps.
         """
-        import hashlib, tempfile
         if not self.check_ffmpeg():
             raise FileNotFoundError("Không tìm thấy FFmpeg để tạo video proxy.")
 
         video_path = os.path.abspath(video_path)
-        stat = os.stat(video_path)
-        vhash = hashlib.md5(f"{video_path}_{stat.st_size}_{stat.st_mtime}_8bit_v2".encode()).hexdigest()[:12]
+        vhash = compute_file_fingerprint(video_path, extra=f"8bit_v3_{height}")[:12]
 
         if not cache_dir:
-            local_cache = os.path.join(os.path.dirname(video_path), ".cache", "proxies")
-            try:
-                os.makedirs(local_cache, exist_ok=True)
-                cache_dir = local_cache
-            except Exception:
-                cache_dir = os.path.join(tempfile.gettempdir(), "autocut_cache", "proxies")
-                os.makedirs(cache_dir, exist_ok=True)
+            cache_dir = get_autocut_cache_dir("proxies")
         else:
             os.makedirs(cache_dir, exist_ok=True)
 
@@ -157,61 +158,54 @@ class VideoProcessor:
         # Bắt buộc ép về 8-bit yuv420p để trình phát HTML5 <video> của Chromium/Electron giải mã mượt 100%
         scale_vf = f"scale=-2:{height},format=yuv420p"
 
-        # 1. Thử NVIDIA NVENC
+        gpu_attempts = []
         if "nvidia" in gpu_encoders:
-            try:
-                cmd_nvenc = [
-                    self.ffmpeg_path, "-y",
-                    "-i", video_path,
-                    "-map", "0:v:0", "-map", "0:a:0?",
-                    "-vf", scale_vf,
-                    "-pix_fmt", "yuv420p",
-                    "-c:v", "h264_nvenc", "-profile:v", "main", "-preset", "p1", "-cq", "28",
-                    "-c:a", "aac", "-b:a", "128k",
-                    "-movflags", "+faststart",
-                    proxy_path
-                ]
-                res = subprocess.run(
-                    cmd_nvenc,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
-                )
-                if res.returncode == 0 and os.path.exists(proxy_path) and os.path.getsize(proxy_path) > 1024:
-                    if progress_callback:
-                        progress_callback("Tạo video proxy thành công bằng NVIDIA NVENC.", progress=100)
-                    return proxy_path
-            except Exception:
-                pass
-
-        # 2. Thử Intel QSV
+            gpu_attempts.append((
+                "NVIDIA NVENC",
+                ["-hwaccel", "auto"],
+                ["-c:v", "h264_nvenc", "-profile:v", "main", "-preset", "p1", "-cq", "28"]
+            ))
         if "intel" in gpu_encoders:
+            gpu_attempts.append((
+                "Intel QSV",
+                ["-hwaccel", "auto"],
+                ["-c:v", "h264_qsv", "-profile:v", "main", "-global_quality", "28"]
+            ))
+        if "amd" in gpu_encoders:
+            gpu_attempts.append((
+                "AMD AMF",
+                ["-hwaccel", "auto"],
+                ["-c:v", "h264_amf", "-quality", "speed", "-rc", "cqp", "-qp_i", "28", "-qp_p", "28"]
+            ))
+
+        for label, hw_args, enc_args in gpu_attempts:
             try:
-                cmd_qsv = [
+                cmd_gpu = [
                     self.ffmpeg_path, "-y",
+                    *hw_args,
                     "-i", video_path,
                     "-map", "0:v:0", "-map", "0:a:0?",
                     "-vf", scale_vf,
                     "-pix_fmt", "yuv420p",
-                    "-c:v", "h264_qsv", "-profile:v", "main", "-global_quality", "28",
+                    *enc_args,
                     "-c:a", "aac", "-b:a", "128k",
                     "-movflags", "+faststart",
                     proxy_path
                 ]
                 res = subprocess.run(
-                    cmd_qsv,
+                    cmd_gpu,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
                 )
                 if res.returncode == 0 and os.path.exists(proxy_path) and os.path.getsize(proxy_path) > 1024:
                     if progress_callback:
-                        progress_callback("Tạo video proxy thành công bằng Intel QSV.", progress=100)
+                        progress_callback(f"Tạo video proxy thành công bằng {label}.", progress=100)
                     return proxy_path
             except Exception:
                 pass
 
-        # 3. Fallback CPU (libx264 ultrafast, crf 28)
+        # Fallback CPU (libx264 ultrafast, crf 28)
         cmd_cpu = [
             self.ffmpeg_path, "-y",
             "-i", video_path,
@@ -241,24 +235,16 @@ class VideoProcessor:
         Trích xuất filmstrip thumbnails định kỳ (mỗi 1s hoặc 2s một frame)
         để hiển thị dải hình ảnh preview liên tục trên timeline giống CapCut / Premiere Pro.
         """
-        import hashlib, tempfile, json
+        import json
         if not self.check_ffmpeg():
             raise FileNotFoundError("Không tìm thấy FFmpeg để tạo filmstrip.")
 
         video_path = os.path.abspath(video_path)
-        stat = os.stat(video_path)
-        vhash = hashlib.md5(f"{video_path}_{stat.st_size}_{stat.st_mtime}_{interval_sec}".encode()).hexdigest()[:12]
+        vhash = compute_file_fingerprint(video_path, extra=f"fs_{interval_sec}_{thumb_width}x{thumb_height}")[:12]
 
         if not cache_dir:
-            local_cache = os.path.join(os.path.dirname(video_path), ".cache", "filmstrips", vhash)
-            try:
-                os.makedirs(local_cache, exist_ok=True)
-                cache_dir = local_cache
-            except Exception:
-                cache_dir = os.path.join(tempfile.gettempdir(), "autocut_cache", "filmstrips", vhash)
-                os.makedirs(cache_dir, exist_ok=True)
-        else:
-            os.makedirs(cache_dir, exist_ok=True)
+            cache_dir = os.path.join(get_autocut_cache_dir("filmstrips"), vhash)
+        os.makedirs(cache_dir, exist_ok=True)
 
         meta_file = os.path.join(cache_dir, "filmstrip_meta.json")
         if os.path.exists(meta_file):
@@ -274,21 +260,37 @@ class VideoProcessor:
             progress_callback("Đang tạo filmstrip preview cho timeline...", progress=30)
 
         thumb_pattern = os.path.join(cache_dir, "thumb_%04d.jpg")
-        cmd = [
+        vf_str = f"fps=1/{interval_sec},scale={thumb_width}:{thumb_height}:force_original_aspect_ratio=decrease,pad={thumb_width}:{thumb_height}:(ow-iw)/2:(oh-ih)/2"
+        cmd_hw = [
             self.ffmpeg_path, "-y",
+            "-hwaccel", "auto",
             "-i", video_path,
-            "-vf", f"fps=1/{interval_sec},scale={thumb_width}:{thumb_height}:force_original_aspect_ratio=decrease,pad={thumb_width}:{thumb_height}:(ow-iw)/2:(oh-ih)/2",
+            "-vf", vf_str,
             "-q:v", "4",
             thumb_pattern
         ]
         res = subprocess.run(
-            cmd,
+            cmd_hw,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
         )
         if res.returncode != 0:
-            raise RuntimeError(f"Lỗi khi trích xuất filmstrip: {res.stderr.decode('utf-8', errors='ignore')[:300]}")
+            cmd_sw = [
+                self.ffmpeg_path, "-y",
+                "-i", video_path,
+                "-vf", vf_str,
+                "-q:v", "4",
+                thumb_pattern
+            ]
+            res = subprocess.run(
+                cmd_sw,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
+            )
+            if res.returncode != 0:
+                raise RuntimeError(f"Lỗi khi trích xuất filmstrip: {res.stderr.decode('utf-8', errors='ignore')[:300]}")
 
         thumbs = sorted([f for f in os.listdir(cache_dir) if f.startswith("thumb_") and f.endswith(".jpg")])
         meta = {
@@ -319,8 +321,8 @@ class VideoProcessor:
         if not keep_segments:
             raise ValueError("Không có đoạn video nào được chọn để giữ lại.")
 
-        temp_dir = os.path.dirname(output_path)
-        concat_file_path = os.path.join(temp_dir, "concat_list.txt")
+        temp_dir = get_autocut_cache_dir("temp")
+        concat_file_path = os.path.join(temp_dir, f"concat_list_{uuid.uuid4().hex[:8]}.txt")
 
         # Ghi danh sách file concat
         # Dùng format:
@@ -423,6 +425,34 @@ class VideoProcessor:
 
         return True
 
+    def _resolve_rnnoise_filter(self) -> str:
+        """Tìm model mạng nơ-ron RNNoise (bd.rnnn), ưu tiên bản cache đường dẫn sạch cho FFmpeg arnndn."""
+        cache_dir = get_autocut_cache_dir("models/rnnoise")
+        cache_model = os.path.join(cache_dir, "bd.rnnn")
+        if not os.path.isfile(cache_model):
+            candidates = [
+                os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "rnnoise", "bd.rnnn"),
+                os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "models", "rnnoise", "bd.rnnn"),
+                os.path.join(os.path.dirname(sys.executable), "..", "models", "rnnoise", "bd.rnnn"),
+            ]
+            env_models = os.environ.get("MODELS_DIR", "").strip()
+            if env_models:
+                candidates.insert(0, os.path.join(env_models, "rnnoise", "bd.rnnn"))
+            for cand in candidates:
+                cand_abs = os.path.abspath(cand)
+                if os.path.isfile(cand_abs):
+                    try:
+                        os.makedirs(cache_dir, exist_ok=True)
+                        shutil.copy2(cand_abs, cache_model)
+                    except Exception:
+                        cache_model = cand_abs
+                    break
+
+        if os.path.isfile(cache_model):
+            m_clean = cache_model.replace("\\", "/").replace(":", "\\:")
+            return f"highpass=f=65,arnndn=m='{m_clean}':mix=0.85"
+        return "highpass=f=65,afftdn=nf=-22"
+
     def cut_accurate(self, video_path, keep_segments, output_path, export_settings, progress_callback=None):
         """
         Cắt ghép video chính xác ở cấp độ frame (Re-encode).
@@ -435,8 +465,10 @@ class VideoProcessor:
         if not keep_segments:
             raise ValueError("Không có đoạn video nào được chọn để giữ lại.")
 
-        temp_dir = os.path.dirname(output_path)
-        filter_file_path = os.path.join(temp_dir, "ffmpeg_filters.txt")
+        temp_dir = get_autocut_cache_dir("temp")
+        run_uid = uuid.uuid4().hex[:8]
+        filter_file_path = os.path.join(temp_dir, f"ffmpeg_filters_{run_uid}.txt")
+        ass_file_path = None
 
         audio_extensions = ('.mp3', '.wav', '.m4a', '.flac', '.aac', '.ogg', '.wma')
         is_audio_output = output_path.lower().endswith(audio_extensions) or export_settings.get("is_audio_only", False)
@@ -458,12 +490,12 @@ class VideoProcessor:
         if not width or not height:
             try:
                 import av
-                c = av.open(video_path)
-                vs = next((s for s in c.streams if s.type == 'video'), None)
-                if vs:
-                    width = vs.width
-                    height = vs.height
-                    fps = float(vs.average_rate) if vs.average_rate else 30.0
+                with av.open(video_path) as c:
+                    vs = next((s for s in c.streams if s.type == 'video'), None)
+                    if vs:
+                        width = vs.width
+                        height = vs.height
+                        fps = float(vs.average_rate) if vs.average_rate else 30.0
             except Exception:
                 width = 1080
                 height = 1920
@@ -476,7 +508,7 @@ class VideoProcessor:
         enable_loudnorm = export_settings.get("enable_loudnorm", False)
         audio_filters = []
         if enable_denoise:
-            audio_filters.append("afftdn=nf=-25")
+            audio_filters.append(self._resolve_rnnoise_filter())
         if enable_loudnorm:
             audio_filters.append("loudnorm=I=-16:TP=-1.5:LRA=11")
         af_chain = ",".join(audio_filters)
@@ -491,6 +523,7 @@ class VideoProcessor:
                     continue
                 orig_s = float(b.get("start", 0))
                 orig_e = float(b.get("end", orig_s + 3.0))
+                base_b_start = float(b.get("broll_start", 0.0) or 0.0)
                 if orig_e <= orig_s:
                     continue
 
@@ -499,7 +532,7 @@ class VideoProcessor:
                         "path": b_path,
                         "start": orig_s,
                         "end": orig_e,
-                        "src_start": 0.0
+                        "src_start": base_b_start
                     })
                 else:
                     for seg in keep_segments:
@@ -513,8 +546,12 @@ class VideoProcessor:
                                 "path": b_path,
                                 "start": fin_s,
                                 "end": fin_e,
-                                "src_start": max(0.0, ov_s - orig_s)
+                                "src_start": base_b_start + max(0.0, ov_s - orig_s)
                             })
+
+        if active_brolls:
+            # Khi có B-Roll cần overlay, luôn dùng nhánh multi-input chuẩn để không bị bỏ qua B-Roll
+            is_burn_only = False
 
         if is_burn_only and not is_audio_output:
             sub_settings = export_settings.get("subtitle_settings", {})
@@ -522,7 +559,7 @@ class VideoProcessor:
             burn_subtitles = sub_settings.get("burn_subtitles", False) and len(words) > 0
             
             if burn_subtitles:
-                ass_file_path = os.path.join(temp_dir, "autocut_subtitles.ass")
+                ass_file_path = os.path.join(temp_dir, f"autocut_subtitles_{run_uid}.ass")
                 try:
                     from subtitle_processor import create_ass_subtitle_file
                     create_ass_subtitle_file(words, None, sub_settings, ass_file_path, video_width=width, video_height=height)
@@ -545,8 +582,9 @@ class VideoProcessor:
                         
                     filter_lines.append(f"[0:v]subtitles='{ass_path_clean}'{font_dir_arg}[subv];")
                 except Exception as sub_err:
-                    print(f"[Warning] Failed to generate subtitles in burn_only: {sub_err}", sys.stderr)
+                    print(f"[Warning] Failed to generate subtitles in burn_only: {sub_err}", file=sys.stderr)
                     filter_lines.append(f"[0:v]null[subv];")
+                    ass_file_path = None
             else:
                 filter_lines.append(f"[0:v]null[subv];")
 
@@ -614,7 +652,7 @@ class VideoProcessor:
             if burn_subtitles:
                 try:
                     from subtitle_processor import create_ass_subtitle_file
-                    ass_file_path = os.path.join(temp_dir, "autocut_subtitles.ass")
+                    ass_file_path = os.path.join(temp_dir, f"autocut_subtitles_{run_uid}.ass")
                     create_ass_subtitle_file(words, keep_segments, sub_settings, ass_file_path, video_width=width, video_height=height)
                     
                     ass_path_clean = ass_file_path.replace("\\", "/").replace(":", "\\:")
@@ -635,7 +673,7 @@ class VideoProcessor:
                         font_dir_arg = f":fontsdir='{';'.join(font_dirs)}'"
                         
                 except Exception as sub_err:
-                    print(f"[Warning] Failed to generate subtitles: {sub_err}", sys.stderr)
+                    print(f"[Warning] Failed to generate subtitles: {sub_err}", file=sys.stderr)
                     ass_file_path = None
 
             audio_dest = "[raw_outa]" if af_chain else "[outa]"
@@ -700,27 +738,30 @@ class VideoProcessor:
                 output_path
             ]
         else:
-            gpu = export_settings.get("gpu", "cpu")
+            raw_gpu = (export_settings.get("gpu", "auto") or "auto").lower().strip()
             format_ext = export_settings.get("format", "mp4").lower()
             codec = export_settings.get("codec", "h264").lower()
-            
+
+            rt_cfg = get_optimal_runtime_config(gpu_pref=raw_gpu, ffmpeg_path=self.ffmpeg_path)
+            gpus_supported = rt_cfg["working_encoders"]
+            av1_supported = rt_cfg["av1_encoders"]
+            cpu_preset = rt_cfg["cpu_preset"]
+            gpu = rt_cfg["best_gpu"]
+
             v_encoder = "libx264"
             a_encoder = "aac"
             encoder_args = []
-
-            gpus_supported = self.detect_gpu_encoders()
 
             # Tự động lấy bitrate từ video gốc để bảo toàn bitrate cao nhất cho video xuất ra
             orig_bitrate = None
             try:
                 import av
-                _c = av.open(video_path)
-                _vs = next((s for s in _c.streams if s.type == 'video'), None)
-                if _vs and _vs.bit_rate and _vs.bit_rate > 0:
-                    orig_bitrate = int(_vs.bit_rate)
-                elif _c.bit_rate and _c.bit_rate > 0:
-                    orig_bitrate = int(_c.bit_rate * 0.95)
-                _c.close()
+                with av.open(video_path) as _c:
+                    _vs = next((s for s in _c.streams if s.type == 'video'), None)
+                    if _vs and _vs.bit_rate and _vs.bit_rate > 0:
+                        orig_bitrate = int(_vs.bit_rate)
+                    elif _c.bit_rate and _c.bit_rate > 0:
+                        orig_bitrate = int(_c.bit_rate * 0.95)
             except Exception:
                 pass
 
@@ -751,22 +792,26 @@ class VideoProcessor:
                 except Exception:
                     pass
 
-            # Áp dụng GPU nếu được chọn và khả dụng
+            # Áp dụng GPU tối ưu cho phần cứng máy hiện tại
+            used_hw = False
             if gpu == "nvidia" and "nvidia" in gpus_supported:
                 if codec == "h264":
                     v_encoder = "h264_nvenc"
+                    used_hw = True
                     if orig_bitrate:
                         encoder_args = ["-rc:v", "vbr", "-b:v", str(orig_bitrate), "-maxrate:v", str(int(orig_bitrate * 1.25)), "-bufsize:v", str(orig_bitrate * 2), "-cq:v", "15", "-preset", "p4"]
                     else:
                         encoder_args = ["-cq:v", "15", "-preset", "p4", "-rc", "constqp"]
                 elif codec == "hevc":
                     v_encoder = "hevc_nvenc"
+                    used_hw = True
                     if orig_bitrate:
                         encoder_args = ["-rc:v", "vbr", "-b:v", str(orig_bitrate), "-maxrate:v", str(int(orig_bitrate * 1.25)), "-bufsize:v", str(orig_bitrate * 2), "-cq:v", "17", "-preset", "p4"]
                     else:
                         encoder_args = ["-cq:v", "17", "-preset", "p4", "-rc", "constqp"]
-                elif codec == "av1":
+                elif codec == "av1" and "nvidia" in av1_supported:
                     v_encoder = "av1_nvenc"
+                    used_hw = True
                     if orig_bitrate:
                         encoder_args = ["-rc:v", "vbr", "-b:v", str(orig_bitrate), "-maxrate:v", str(int(orig_bitrate * 1.25)), "-bufsize:v", str(orig_bitrate * 2), "-cq:v", "19", "-preset", "p4"]
                     else:
@@ -774,40 +819,50 @@ class VideoProcessor:
             elif gpu == "intel" and "intel" in gpus_supported:
                 if codec == "h264":
                     v_encoder = "h264_qsv"
+                    used_hw = True
                     encoder_args = ["-global_quality", "16", "-preset", "balanced"]
                 elif codec == "hevc":
                     v_encoder = "hevc_qsv"
+                    used_hw = True
                     encoder_args = ["-global_quality", "18", "-preset", "balanced"]
-                elif codec == "av1":
+                elif codec == "av1" and "intel" in av1_supported:
                     v_encoder = "av1_qsv"
+                    used_hw = True
                     encoder_args = ["-global_quality", "20", "-preset", "balanced"]
             elif gpu == "amd" and "amd" in gpus_supported:
                 if codec == "h264":
                     v_encoder = "h264_amf"
+                    used_hw = True
                     encoder_args = ["-rc", "0", "-quality", "0"]
                 elif codec == "hevc":
                     v_encoder = "hevc_amf"
+                    used_hw = True
                     encoder_args = ["-rc", "0", "-quality", "0"]
-            else:
-                # CPU fallback
+                elif codec == "av1" and "amd" in av1_supported:
+                    v_encoder = "av1_amf"
+                    used_hw = True
+                    encoder_args = ["-rc", "0", "-quality", "0"]
+
+            if not used_hw:
+                # CPU fallback tối ưu theo số nhân CPU của máy
                 if codec == "h264":
                     v_encoder = "libx264"
                     if orig_bitrate:
-                        encoder_args = ["-b:v", str(orig_bitrate), "-maxrate", str(int(orig_bitrate * 1.25)), "-bufsize", str(orig_bitrate * 2), "-crf", "15", "-preset", "medium"]
+                        encoder_args = ["-b:v", str(orig_bitrate), "-maxrate", str(int(orig_bitrate * 1.25)), "-bufsize", str(orig_bitrate * 2), "-crf", "15", "-preset", cpu_preset, "-threads", "0"]
                     else:
-                        encoder_args = ["-crf", "15", "-preset", "medium"]
+                        encoder_args = ["-crf", "15", "-preset", cpu_preset, "-threads", "0"]
                 elif codec == "hevc":
                     v_encoder = "libx265"
                     if orig_bitrate:
-                        encoder_args = ["-b:v", str(orig_bitrate), "-maxrate", str(int(orig_bitrate * 1.25)), "-bufsize", str(orig_bitrate * 2), "-crf", "18", "-preset", "medium"]
+                        encoder_args = ["-b:v", str(orig_bitrate), "-maxrate", str(int(orig_bitrate * 1.25)), "-bufsize", str(orig_bitrate * 2), "-crf", "18", "-preset", cpu_preset, "-threads", "0"]
                     else:
-                        encoder_args = ["-crf", "18", "-preset", "medium"]
+                        encoder_args = ["-crf", "18", "-preset", cpu_preset, "-threads", "0"]
                 elif codec == "av1":
                     v_encoder = "libsvtav1"
                     if orig_bitrate:
-                        encoder_args = ["-b:v", str(orig_bitrate), "-crf", "22", "-preset", "5"]
+                        encoder_args = ["-b:v", str(orig_bitrate), "-crf", "22", "-preset", "6"]
                     else:
-                        encoder_args = ["-crf", "22", "-preset", "5"]
+                        encoder_args = ["-crf", "22", "-preset", "6"]
 
             input_args = ["-i", video_path]
             if has_thumb:
@@ -851,9 +906,9 @@ class VideoProcessor:
                 # Cấu hình lại cho CPU
                 v_encoder_cpu = "libx264" if codec == "h264" else ("libx265" if codec == "hevc" else "libsvtav1")
                 if orig_bitrate:
-                    encoder_args_cpu = ["-b:v", str(orig_bitrate), "-maxrate", str(int(orig_bitrate * 1.25)), "-bufsize", str(orig_bitrate * 2), "-crf", "15", "-preset", "medium"] if codec == "h264" else (["-b:v", str(orig_bitrate), "-maxrate", str(int(orig_bitrate * 1.25)), "-bufsize", str(orig_bitrate * 2), "-crf", "18", "-preset", "medium"] if codec == "hevc" else ["-b:v", str(orig_bitrate), "-crf", "22", "-preset", "5"])
+                    encoder_args_cpu = ["-b:v", str(orig_bitrate), "-maxrate", str(int(orig_bitrate * 1.25)), "-bufsize", str(orig_bitrate * 2), "-crf", "15", "-preset", cpu_preset, "-threads", "0"] if codec == "h264" else (["-b:v", str(orig_bitrate), "-maxrate", str(int(orig_bitrate * 1.25)), "-bufsize", str(orig_bitrate * 2), "-crf", "18", "-preset", cpu_preset, "-threads", "0"] if codec == "hevc" else ["-b:v", str(orig_bitrate), "-crf", "22", "-preset", "6"])
                 else:
-                    encoder_args_cpu = ["-crf", "15", "-preset", "medium"] if codec == "h264" else (["-crf", "18", "-preset", "medium"] if codec == "hevc" else ["-crf", "22", "-preset", "5"])
+                    encoder_args_cpu = ["-crf", "15", "-preset", cpu_preset, "-threads", "0"] if codec == "h264" else (["-crf", "18", "-preset", cpu_preset, "-threads", "0"] if codec == "hevc" else ["-crf", "22", "-preset", "6"])
                 
                 # Tạo lại script filter vì hàm _run_ffmpeg đã xóa nó
                 with open(filter_file_path, "w", encoding="utf-8") as f:
@@ -873,12 +928,20 @@ class VideoProcessor:
                     output_path
                 ]
                 
-                try:
-                    self._run_ffmpeg(cmd_cpu, total_output_duration, filter_file_path, progress_callback)
-                    if progress_callback:
-                        progress_callback("Accurate export completed via CPU fallback!", progress=100)
-                    return True
-                except Exception as cpu_error:
-                    raise cpu_error
+                self._run_ffmpeg(cmd_cpu, total_output_duration, filter_file_path, progress_callback)
+                if progress_callback:
+                    progress_callback("Accurate export completed via CPU fallback!", progress=100)
+                return True
             else:
                 raise e
+        finally:
+            if ass_file_path and os.path.exists(ass_file_path):
+                try:
+                    os.remove(ass_file_path)
+                except Exception:
+                    pass
+            if filter_file_path and os.path.exists(filter_file_path):
+                try:
+                    os.remove(filter_file_path)
+                except Exception:
+                    pass

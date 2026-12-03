@@ -12,6 +12,7 @@ from nlp_processor import (
     normalize_text,
     get_meaningful_words,
     get_core_content_words,
+    words_fuzzy_match,
     is_parallel_or_contrastive,
     is_guard_phrase,
     sweep_orphan_words,
@@ -54,19 +55,25 @@ def discover_saved_gemini_keys():
     return found_keys
 
 
-def detect_ollama_llm_model():
+def detect_ollama_llm_model(preferred_model=""):
     """Kiểm tra xem trên máy có Ollama Local LLM (vd: gemma4, qwen2.5, llama3) đang chạy không."""
     try:
         req = urllib.request.Request("http://localhost:11434/api/tags")
         with urllib.request.urlopen(req, timeout=2) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             models = [m.get("name", "") for m in data.get("models", []) if m.get("name")]
-            # Ưu tiên các model text/reasoning mạnh như gemma4, qwen2.5, llama3
-            for pref in ("gemma4", "qwen2.5", "qwen3", "llama3", "mistral", "deepseek"):
-                for m in models:
-                    if pref in m.lower() and "vl" not in m.lower():
+            text_models = [m for m in models if "vl" not in m.lower() and "embed" not in m.lower()]
+            pref_clean = (preferred_model or "").strip().lower()
+            if pref_clean and pref_clean != "auto":
+                for m in text_models:
+                    if m.lower() == pref_clean or pref_clean in m.lower():
                         return m
-            return models[0] if models else None
+            # Ưu tiên các model text/reasoning mạnh như gemma4, qwen2.5, llama3
+            for pref in ("gemma4", "qwen2.5", "qwen3", "llama3", "deepseek", "mistral"):
+                for m in text_models:
+                    if pref in m.lower():
+                        return m
+            return text_models[0] if text_models else None
     except Exception:
         return None
 
@@ -173,22 +180,22 @@ class LLMProcessor:
         self.raw_api_key = (api_key or "").strip()
         self.engine = (engine or "gemini").lower().strip()
         if self.engine == "local":
-            self.engine = "gemini"
-        self.model = model.strip() if model else ("gemini-2.5-flash" if self.engine == "gemini" else "gpt-4o-mini")
-        self.custom_prompt = (custom_prompt or "").strip()
-
-        # Tự động thu thập danh sách API Key (từ input + từ LocalStorage nếu input trống)
-        raw_keys = [re.sub(r'["\'\s]', '', k) for k in re.split(r'[,;\n\r]+', self.raw_api_key) if re.sub(r'["\'\s]', '', k)]
-        if not raw_keys and self.engine == "gemini":
-            raw_keys = discover_saved_gemini_keys()
+            self.model = (model or "").strip()
+            self.api_keys = []
+            self.api_key = ""
         else:
-            # Bổ sung thêm các key dự phòng từ LocalStorage để xoay vòng nếu key chính hết quota
-            for saved_k in discover_saved_gemini_keys():
-                if saved_k not in raw_keys:
-                    raw_keys.append(saved_k)
-
-        self.api_keys = list(dict.fromkeys(raw_keys))
-        self.api_key = self.api_keys[0] if self.api_keys else ""
+            self.model = model.strip() if model else ("gemini-2.5-flash" if self.engine == "gemini" else "gpt-4o-mini")
+            raw_keys = [re.sub(r'["\'\s]', '', k) for k in re.split(r'[,;\n\r]+', self.raw_api_key) if re.sub(r'["\'\s]', '', k)]
+            if self.engine == "gemini":
+                if not raw_keys:
+                    raw_keys = discover_saved_gemini_keys()
+                else:
+                    for saved_k in discover_saved_gemini_keys():
+                        if saved_k not in raw_keys:
+                            raw_keys.append(saved_k)
+            self.api_keys = list(dict.fromkeys(raw_keys))
+            self.api_key = self.api_keys[0] if self.api_keys else ""
+        self.custom_prompt = (custom_prompt or "").strip()
 
     def process_with_llm(self, words_list, video_duration, settings, progress_callback=None):
         """
@@ -220,15 +227,23 @@ class LLMProcessor:
         keep_flags = [w.get("keep", True) for w in local_words]
         reasons = {idx: w.get("reason_cut", "phrase_repetition") for idx, w in enumerate(local_words) if not w.get("keep", True)}
 
-        # Kiểm tra nguồn AI ngữ nghĩa sâu (Cloud Gemini / OpenAI hoặc Ollama Local LLM)
-        has_cloud_key = bool(self.api_keys) if self.engine == "gemini" else bool(self.api_key)
-        ollama_model = None
-        if not has_cloud_key:
-            ollama_model = detect_ollama_llm_model()
+        # Kiểm tra nguồn AI ngữ nghĩa sâu (tôn trọng tuyệt đối chế độ Local Offline)
+        if self.engine == "local":
+            has_cloud_key = False
+            ollama_model = detect_ollama_llm_model(self.model)
             if not ollama_model:
                 if progress_callback:
-                    progress_callback("Hoàn tất phân tích bằng AI Local nâng cấp (không tìm thấy Cloud API Key).", progress=90)
+                    progress_callback("Hoàn tất phân tích 100% Offline bằng AI Local nâng cấp (không gửi dữ liệu lên Cloud).", progress=90)
                 return local_words, local_keep_segments
+        else:
+            has_cloud_key = bool(self.api_keys) if self.engine == "gemini" else bool(self.api_key)
+            ollama_model = None
+            if not has_cloud_key:
+                ollama_model = detect_ollama_llm_model(self.model)
+                if not ollama_model:
+                    if progress_callback:
+                        progress_callback("Hoàn tất phân tích bằng AI Local nâng cấp (không tìm thấy Cloud API Key).", progress=90)
+                    return local_words, local_keep_segments
 
         # ── GIAI ĐOẠN 2: AI CLOUD / LLM SEMANTIC DISFLUENCY ANALYSIS ──
         if progress_callback:
@@ -245,11 +260,14 @@ class LLMProcessor:
             OVERLAP = 60
             n_words = len(words_list)
             llm_cut_map = {}
+            all_cut_spans = []
+            all_restore_ids = set()
+            all_word_fixes = {}
 
             chunk_starts = list(range(0, n_words, CHUNK_SIZE - OVERLAP))
             for c_idx, start_idx in enumerate(chunk_starts):
                 end_idx = min(n_words, start_idx + CHUNK_SIZE)
-                chunk_cuts = self._analyze_chunk_with_llm(
+                chunk_res = self._analyze_chunk_with_llm(
                     words_list=words_list,
                     local_keep_flags=keep_flags,
                     start_idx=start_idx,
@@ -257,7 +275,13 @@ class LLMProcessor:
                     has_cloud_key=has_cloud_key,
                     ollama_model=ollama_model
                 )
-                llm_cut_map.update(chunk_cuts)
+                if isinstance(chunk_res, dict) and "cut_map" in chunk_res:
+                    llm_cut_map.update(chunk_res.get("cut_map", {}))
+                    all_cut_spans.extend(chunk_res.get("cut_spans", []))
+                    all_restore_ids.update(chunk_res.get("restore_ids", set()))
+                    all_word_fixes.update(chunk_res.get("word_fixes", {}))
+                elif isinstance(chunk_res, dict):
+                    llm_cut_map.update(chunk_res)
                 if end_idx >= n_words:
                     break
 
@@ -265,14 +289,29 @@ class LLMProcessor:
             if progress_callback:
                 progress_callback("Giai đoạn 3/3 [Hybrid Fusion]: Đồng bộ biên cắt AI Cloud + AI Local & khử từ mồ côi...", progress=88)
 
+            # 3.0. Hỗ trợ 2 chiều:
+            # - Khôi phục những đoạn AI Local lỡ cắt oan nếu LLM chỉ định qua restore_ranges
+            # - Chuẩn hóa từ bị Whisper nghe sai tên thương hiệu/thuật ngữ qua word_fixes (giữ nguyên dấu câu & timestamp)
+            for r_idx in all_restore_ids:
+                if 0 <= r_idx < n_words and not keep_flags[r_idx] and reasons.get(r_idx) == "phrase_repetition":
+                    keep_flags[r_idx] = True
+                    reasons.pop(r_idx, None)
+
+            for f_idx, fixed_w in all_word_fixes.items():
+                if 0 <= f_idx < n_words and isinstance(fixed_w, str):
+                    fw = fixed_w.strip()
+                    if 1 <= len(fw) <= 32 and len(fw.split()) <= 3:
+                        orig_w = str(words_list[f_idx].get("word", ""))
+                        m_punct = re.search(r"([.,?!:;…]+)$", orig_w.strip())
+                        if m_punct and not re.search(r"[.,?!:;…]$", fw):
+                            fw = fw + m_punct.group(1)
+                        words_list[f_idx]["word"] = fw
+
             # Bảo vệ chống cắt lố (Anti-Overcut Guard):
-            # Nếu một cụm từ >= 4 chữ được người nói lặp lại nhiều lần (AI Local đã cắt các lần nháp trước
-            # và giữ lại đúng 1 lần chuẩn để ghép nối câu, ví dụ: giữ lại "Về mặt cơ bản thì đây là một cái phần mềm"
-            # để nối vào "Giúp cho các bạn biết được là..."), không cho phép LLM xóa nốt lần xuất hiện cuối cùng đó!
             local_kept_flags = list(keep_flags)
 
             for idx, reason in llm_cut_map.items():
-                if 0 <= idx < n_words:
+                if 0 <= idx < n_words and idx not in all_restore_ids:
                     keep_flags[idx] = False
                     reasons[idx] = reason
 
@@ -375,11 +414,9 @@ class LLMProcessor:
                                 restored = True
                                 break
 
-                        # 3D. Bảo vệ chống LLM tự bịa lý do "Lặp câu" cho một câu/đoạn giải thích độc lập hoặc cấu trúc song song/đối lập:
-                        # Một câu nháp (retake) thật sự mà AI Local chưa cắt bắt buộc phải:
-                        #   1) Không phải là cấu trúc liệt kê song hành / đối lập ("một là khen ... hai là chê", "tiêu cực hay tích cực", "cũng như là...").
-                        #   2) Được nói lại ở ngay mệnh đề kế tiếp (after_near) với cùng từ mở đầu VÀ có trùng từ khóa cốt lõi (Core Content Words),
-                        #      hoặc có tỷ lệ trùng lặp tuần tự từ khóa cốt lõi >= 45%.
+                        # 3D. Hậu kiểm câu nháp ngữ nghĩa (Semantic Retake Verification):
+                        # Hỗ trợ cả câu nháp lặp từ vựng lẫn câu nháp ĐỔI CÁCH DIỄN ĐẠT (paraphrase retake)
+                        # miễn là LLM chỉ định rõ replaced_by_id tin cậy (>= 0.80) ngay phía sau và KHÔNG phải câu đối lập.
                         if not restored and seg_len >= 4:
                             seg_words = norm_all[seg_s:seg_e]
                             seg_core = get_core_content_words(seg_words)
@@ -391,17 +428,36 @@ class LLMProcessor:
                                     kept_after.append(norm_all[k_ptr])
                                 k_ptr += 1
 
+                            # Tìm thông tin replaced_by_id & confidence do LLM trả về cho khoảng [seg_s, seg_e)
+                            matched_span_meta = None
+                            for sp in all_cut_spans:
+                                if not (sp["end_id"] < seg_s or sp["start_id"] >= seg_e):
+                                    matched_span_meta = sp
+                                    break
+                            rep_id = matched_span_meta.get("replaced_by_id") if matched_span_meta else None
+                            rep_conf = float(matched_span_meta.get("confidence", 0.0) or 0.0) if matched_span_meta else 0.0
+                            has_verified_replacement = (
+                                rep_id is not None
+                                and seg_e <= rep_id < min(n_words, seg_e + 45)
+                                and keep_flags[rep_id]
+                                and rep_conf >= 0.80
+                            )
+
                             # Nếu là cấu trúc song song / đối lập -> khôi phục ngay lập tức!
                             if is_parallel_or_contrastive(seg_words, kept_after):
                                 for k in range(seg_s, seg_e):
                                     keep_flags[k] = True
                                     reasons.pop(k, None)
-                            elif len(seg_core) >= 2:
+                            elif len(seg_core) >= 2 or has_verified_replacement:
                                 after_core = get_core_content_words(kept_after)
-                                sm_core = difflib.SequenceMatcher(None, seg_core, after_core, autojunk=False)
+                                canon_seg_core = []
+                                for sc in seg_core:
+                                    rep_sc = next((ac for ac in after_core if words_fuzzy_match(sc, ac, allow_prefix=True)), sc)
+                                    canon_seg_core.append(rep_sc)
+                                sm_core = difflib.SequenceMatcher(None, canon_seg_core, after_core, autojunk=False)
                                 seq_core_match = sum(b.size for b in sm_core.get_matching_blocks())
                                 seq_ratio = seq_core_match / len(seg_core) if seg_core else 0.0
-                                set_core_overlap = len(set(seg_core) & set(after_core))
+                                set_core_overlap = len(set(canon_seg_core) & set(after_core))
 
                                 head_matches_after = (
                                     len(kept_after) >= 2
@@ -411,14 +467,22 @@ class LLMProcessor:
                                         or (len(kept_after) >= 3 and seg_words[:2] == kept_after[1:3])
                                     )
                                 )
+                                gap_at_end = (words_list[seg_e]["start"] - words_list[seg_e - 1]["end"]) if seg_e < n_words else 0.0
+                                ends_with_full_stop = words_list[seg_e - 1]["word"].strip().endswith((".", "!", "?"))
 
-                                # Đoạn dài > 26 từ mà AI Local giữ lại: chỉ cho phép LLM cắt nếu vừa khớp đầu câu vừa trùng >= 50% từ cốt lõi
-                                if seg_len > 26:
-                                    is_valid_llm_retake = head_matches_after and seq_ratio >= 0.50
+                                semantic_paraphrase_ok = (
+                                    has_verified_replacement
+                                    and seg_len <= 28
+                                    and (gap_at_end >= 0.15 or not ends_with_full_stop or set_core_overlap >= 1)
+                                )
+
+                                if seg_len > 28:
+                                    is_valid_llm_retake = (head_matches_after and seq_ratio >= 0.45) or (has_verified_replacement and seq_ratio >= 0.35)
                                 else:
                                     is_valid_llm_retake = (
                                         (head_matches_after and set_core_overlap >= 1 and (seg_len <= 10 or seq_ratio >= 0.30))
-                                        or (seq_ratio >= 0.45 and seq_core_match >= 2)
+                                        or (seq_ratio >= 0.38 and seq_core_match >= 2)
+                                        or semantic_paraphrase_ok
                                     )
 
                                 if not is_valid_llm_retake:
@@ -565,17 +629,22 @@ class LLMProcessor:
             system_instruction += f"\nHướng dẫn bổ sung từ người dùng: {self.custom_prompt}\n"
 
         system_instruction += (
-            "\nĐỊNH DẠNG ĐẦU RA BẮT BUỘC: Trả về DUY NHẤT một JSON hợp lệ chứa danh sách các khoảng ID cần cắt (`cut_ranges`, từ `start_id` đến `end_id` tính cả 2 đầu mút):\n"
+            "\nĐỊNH DẠNG ĐẦU RA BẮT BUỘC: Trả về DUY NHẤT một JSON hợp lệ gồm:\n"
+            "- `cut_ranges`: danh sách khoảng ID cần cắt (`start_id`..`end_id`, kèm `replaced_by_id` là ID chữ đầu của câu chuẩn thay thế nếu là retake, và `confidence` 0.0-1.0).\n"
+            "- `restore_ranges`: (tùy chọn) khôi phục đoạn bị AI Local cắt nhầm nếu đó là vế đối lập/song hành có chủ đích.\n"
+            "- `word_fixes`: (tùy chọn) sửa 1-1 các từ bị Whisper nghe sai tên thương hiệu/thuật ngữ tiếng Anh (VD: 'Relator' -> 'Predator', 'Millilet' -> 'MiniLED', 'UBC' -> 'USB-C').\n"
             "{\n"
             '  "cut_ranges": [\n'
-            '    {"start_id": 10, "end_id": 22, "reason": "phrase_repetition"},\n'
-            '    {"start_id": 45, "end_id": 45, "reason": "filler"}\n'
-            "  ]\n"
+            '    {"start_id": 10, "end_id": 22, "replaced_by_id": 23, "confidence": 0.95, "reason": "phrase_repetition"},\n'
+            '    {"start_id": 45, "end_id": 45, "confidence": 0.99, "reason": "filler"}\n'
+            "  ],\n"
+            '  "restore_ranges": [],\n'
+            '  "word_fixes": []\n'
             "}"
         )
 
         user_content = (
-            f"Gợi ý các vùng lặp đã phát hiện bởi AI Local (hãy kiểm tra, mở rộng nếu thiếu từ đầu/cuối như chữ 'Về', 'thì', 'mà', và bổ sung tất cả các câu nháp ngữ nghĩa còn sót):\n"
+            f"Gợi ý các vùng lặp đã phát hiện bởi AI Local (hãy kiểm tra, mở rộng nếu thiếu từ đầu/cuối, khôi phục vào `restore_ranges` nếu AI Local cắt nhầm câu đối lập, và bổ sung tất cả các câu nháp ngữ nghĩa còn sót):\n"
             f"{local_hint_str}\n\n"
             f"BẢN GHI LỜI THOẠI (từ ID {start_idx} đến {end_idx - 1}):\n"
             f"{formatted_transcript}"
@@ -601,6 +670,9 @@ class LLMProcessor:
 
         llm_result = json.loads(cleaned_json)
         cut_map = {}
+        cut_spans = []
+        restore_ids = set()
+        word_fixes = {}
 
         # Hỗ trợ cả định dạng cut_ranges (ưu tiên, chính xác theo cụm) và cut_items (từng ID lẻ)
         for rng in llm_result.get("cut_ranges", []):
@@ -609,9 +681,28 @@ class LLMProcessor:
                 e_id = int(rng["end_id"])
                 raw_r = rng.get("reason", "phrase_repetition")
                 reason = raw_r if raw_r in ("filler", "word_repetition", "phrase_repetition") else "phrase_repetition"
+                rep_id_raw = rng.get("replaced_by_id")
+                try:
+                    rep_id = int(rep_id_raw) if rep_id_raw is not None else None
+                except Exception:
+                    rep_id = None
+                try:
+                    conf = float(rng.get("confidence", 0.90))
+                except Exception:
+                    conf = 0.90
                 if s_id <= e_id and (e_id - s_id) < 120:
-                    for k in range(max(start_idx, s_id), min(end_idx, e_id + 1)):
-                        cut_map[k] = reason
+                    cs = max(start_idx, s_id)
+                    ce = min(end_idx - 1, e_id)
+                    if cs <= ce:
+                        for k in range(cs, ce + 1):
+                            cut_map[k] = reason
+                        cut_spans.append({
+                            "start_id": cs,
+                            "end_id": ce,
+                            "replaced_by_id": rep_id,
+                            "confidence": conf,
+                            "reason": reason
+                        })
 
         for item in llm_result.get("cut_items", []):
             if isinstance(item, dict) and "id" in item:
@@ -620,7 +711,26 @@ class LLMProcessor:
             elif isinstance(item, int):
                 cut_map[int(item)] = "phrase_repetition"
 
-        return cut_map
+        for r_rng in llm_result.get("restore_ranges", []):
+            if isinstance(r_rng, dict) and "start_id" in r_rng and "end_id" in r_rng:
+                s_id = int(r_rng["start_id"])
+                e_id = int(r_rng["end_id"])
+                if s_id <= e_id and (e_id - s_id) < 80:
+                    for k in range(max(start_idx, s_id), min(end_idx, e_id + 1)):
+                        restore_ids.add(k)
+
+        for wf in llm_result.get("word_fixes", []):
+            if isinstance(wf, dict) and "id" in wf and wf.get("fixed_word"):
+                wid = int(wf["id"])
+                if start_idx <= wid < end_idx:
+                    word_fixes[wid] = str(wf["fixed_word"]).strip()
+
+        return {
+            "cut_map": cut_map,
+            "cut_spans": cut_spans,
+            "restore_ids": restore_ids,
+            "word_fixes": word_fixes
+        }
 
     def _call_gemini_api(self, system_instruction, user_content):
         raw_keys = self.api_keys if self.api_keys else [self.api_key.strip()]
@@ -631,16 +741,10 @@ class LLMProcessor:
 
         GEMINI_CASCADE_ORDER = [
             "gemini-2.5-flash",
-            "gemini-3.5-flash",
-            "gemini-3.8-flash",
-            "gemini-3.7-flash",
-            "gemini-3.6-flash",
-            "gemini-3.1-flash-lite",
             "gemini-2.5-flash-lite",
+            "gemini-2.0-flash",
+            "gemini-2.0-flash-lite",
             "gemini-2.5-pro",
-            "gemini-3.1-pro-preview",
-            "gemini-3-flash-preview",
-            "gemini-4-argon",
             "gemini-flash-latest"
         ]
         candidate_models = []
@@ -664,9 +768,11 @@ class LLMProcessor:
                     {"responseMimeType": "application/json", "temperature": 0.1},
                     {"temperature": 0.1}
                 ]
-                for cfg in configs:
-                    if key_invalid:
+                model_unavailable = False
+                for cfg_idx, cfg in enumerate(configs):
+                    if key_invalid or model_unavailable:
                         break
+                    retry_without_json_mode = False
                     for api_ver in ["v1beta", "v1"]:
                         url = f"https://generativelanguage.googleapis.com/{api_ver}/models/{m}:generateContent?key={cleaned_key}"
                         payload = {
@@ -706,16 +812,24 @@ class LLMProcessor:
                             ):
                                 key_invalid = True
                                 break
-                            if he.code == 404:
-                                # Model không tồn tại trên api_ver này
-                                continue
-                            if he.code == 429:
-                                # Hết quota trên model này, thử model tiếp theo hoặc key tiếp theo
+                            if he.code == 400:
+                                err_lower = err_body.lower()
+                                if cfg_idx == 0 and ("responsemimetype" in err_lower or "generationconfig" in err_lower or "json" in err_lower):
+                                    retry_without_json_mode = True
+                                    break
+                                model_unavailable = True
+                                break
+                            if he.code in (404, 429):
+                                # Model không tồn tại hoặc đã hết quota -> chuyển ngay sang model/key tiếp theo
+                                model_unavailable = True
                                 break
                             continue
                         except Exception as ex:
                             errors.append(str(ex))
                             continue
+                    if not retry_without_json_mode and not key_invalid and not model_unavailable:
+                        # Không gặp lỗi JSON config trên cfg đầu tiên -> chuyển model tiếp theo
+                        break
 
         # Nếu tất cả Gemini Cloud API Key đều hết hạn ngạch (429), thử fallback sang Ollama Local LLM nếu có!
         ollama_model = detect_ollama_llm_model()

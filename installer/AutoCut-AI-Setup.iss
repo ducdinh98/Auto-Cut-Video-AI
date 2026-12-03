@@ -1,9 +1,9 @@
 [Setup]
 AppId={{D37E88A1-88F4-4BC3-9CF2-7B420C289DE1}
 AppName=Auto Cut Video AI
-AppVersion=0.1-beta
-AppVerName=Auto Cut Video AI v0.1 Beta
-VersionInfoVersion=0.1.0.0
+AppVersion=0.3.6-peta
+AppVerName=Auto Cut Video AI v0.3.6-peta
+VersionInfoVersion=0.3.6.0
 AppPublisher=AutoCut AI Team
 AppPublisherURL=https://github.com/ducdinh98/Auto-Cut-Video-AI
 AppSupportURL=https://github.com/ducdinh98/Auto-Cut-Video-AI/issues
@@ -13,8 +13,8 @@ DisableProgramGroupPage=yes
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=admin
-OutputDir=F:\Auto Cut Video Final\release\v0.1-beta
-OutputBaseFilename=AutoCut-AI-Setup-0.1-beta
+OutputDir=F:\Auto Cut Video Final\release\v0.3.6-peta
+OutputBaseFilename=AutoCut-AI-Setup-0.3.6-peta
 SetupIconFile=F:\Auto Cut Video Final\release\Auto Cut Video - Portable\resources\icon.ico
 UninstallDisplayIcon={app}\Auto Cut Video AI.exe
 DiskSpanning=yes

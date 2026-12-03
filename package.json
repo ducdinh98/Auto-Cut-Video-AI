@@ -1,6 +1,6 @@
 {
     "name":  "auto-cut-video",
-    "version":  "0.1.0-beta",
+    "version":  "0.3.6-peta",
     "description":  "Auto Cut Video with AI",
     "author":  "AutoCut AI Team",
     "main":  "src/main/main.js",

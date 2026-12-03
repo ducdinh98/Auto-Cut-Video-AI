@@ -2,6 +2,17 @@ import re
 import difflib
 
 
+# Từ đệm ấp úng thuần túy (luôn cắt nếu bật remove_fillers)
+PURE_HESITATION_FILLERS = {
+    "ừ", "ờ", "ừm", "ờm", "uh", "um", "ah", "uhm", "ohm", "ơ"
+}
+
+# Tiểu từ / từ cảm thán phụ thuộc ngữ cảnh (chỉ cắt khi đứng cô lập giữa khoảng nghỉ hoặc kéo dài)
+CONTEXT_DISCOURSE_PARTICLES = {
+    "à", "dạ", "vâng", "nhỉ", "nhá", "nè", "yep"
+}
+
+
 def normalize_text(text):
     """Chuẩn hóa text: viết thường, loại bỏ dấu câu, loại bỏ khoảng trắng thừa."""
     if not text:
@@ -124,6 +135,77 @@ def get_core_content_words(word_list):
         w for w in word_list
         if w not in COMMON_WORDS and w not in FRAME_AND_CONNECTOR_WORDS and len(w) > 1
     ]
+
+
+def words_fuzzy_match(w_a: str, w_b: str, allow_prefix: bool = False) -> bool:
+    """
+    Kiểm tra 2 token đã chuẩn hóa có khớp ngữ âm / biến thể Whisper / chữ nói dở hay không.
+    - Bảo vệ số khác nhau (4K vs 2K) và cặp đối lập (tốt vs tệ).
+    - Hỗ trợ nói vấp giữa từ ("aero" -> "aeroblade", "abs" -> "abyssal") khi allow_prefix=True.
+    """
+    if not w_a or not w_b:
+        return False
+    if w_a == w_b:
+        return True
+
+    # Bảo vệ con số khác nhau (VD: 120hz vs 240hz, 4k vs 2k)
+    da = re.findall(r"\d+", w_a)
+    db = re.findall(r"\d+", w_b)
+    if (da or db) and da != db:
+        return False
+
+    # Bảo vệ các cặp từ đối lập / song hành
+    for side_a, side_b in CONTRASTIVE_WORD_PAIRS:
+        if (w_a in side_a and w_b in side_b) or (w_b in side_a and w_a in side_b):
+            return False
+
+    # Khớp tiền tố chữ nói vấp dở hoặc viết tắt bị Whisper nghe nhầm ("aero"->"aeroblade", "abs"->"abyssal")
+    if allow_prefix:
+        if len(w_a) >= 4 and len(w_b) >= len(w_a) + 2 and w_b.startswith(w_a):
+            return True
+        if w_a.isascii() and w_b.isascii() and 2 <= len(w_a) <= 4 and len(w_b) >= 5 and w_b.startswith(w_a[:2]):
+            return True
+
+    # Khớp tương đồng ký tự / âm tiết (chủ yếu cho từ tiếng Anh / danh từ riêng >= 4 ký tự)
+    if len(w_a) >= 4 and len(w_b) >= 4:
+        if w_a.isascii() and w_b.isascii():
+            return difflib.SequenceMatcher(None, w_a, w_b).ratio() >= 0.72
+        if len(w_a) >= 5 and len(w_b) >= 5:
+            return difflib.SequenceMatcher(None, w_a, w_b).ratio() >= 0.82
+
+    return False
+
+
+def _grams_match_fuzzy(gram_a, gram_b, allow_last_prefix=True):
+    """Khớp K-gram cho phép tối đa 1 từ sai khác nhẹ về chính tả ASR hoặc chữ nói dở ở cuối cụm."""
+    if gram_a == gram_b:
+        return True
+    k = len(gram_a)
+    if k < 3 or k != len(gram_b):
+        return False
+    diffs = [idx for idx in range(k) if gram_a[idx] != gram_b[idx]]
+    if len(diffs) != 1:
+        return False
+    d_idx = diffs[0]
+    exact_others = [gram_a[idx] for idx in range(k) if idx != d_idx]
+    if not get_meaningful_words(exact_others):
+        return False
+    return words_fuzzy_match(gram_a[d_idx], gram_b[d_idx], allow_prefix=(allow_last_prefix and d_idx >= k - 2))
+
+
+def _canonicalize_pair_sequences(seq_a, seq_b, allow_last_prefix=True):
+    """Chuẩn hóa các từ gần giống (fuzzy/aborted) của seq_a sang dạng tương ứng của seq_b để đối chiếu."""
+    out_a = list(seq_a)
+    n_a = len(out_a)
+    for idx, wa in enumerate(out_a):
+        if wa in seq_b or wa in COMMON_WORDS:
+            continue
+        use_pref = allow_last_prefix and (idx >= n_a - 2)
+        for wb in seq_b:
+            if wb != wa and words_fuzzy_match(wa, wb, allow_prefix=use_pref):
+                out_a[idx] = wb
+                break
+    return out_a
 
 
 def is_parallel_or_contrastive(span_words, post_words):
@@ -369,6 +451,7 @@ def _retake_pass(words_list, keep_flags, enable_guard_words=True, custom_guard_w
             # Chỉ đối chiếu câu A với phần mở đầu tương ứng của câu B (tránh khớp nhầm từ ngẫu nhiên ở cuối một câu B rất dài!)
             head_b_limit = max(len(words_a_all) + 12, int(len(words_a_all) * 1.8), 18)
             words_b_head_all = words_b_all[:head_b_limit]
+            words_a_m_cmp = _canonicalize_pair_sequences(words_a_m, get_meaningful_words(words_b_head_all), allow_last_prefix=True)
             words_b_m = get_meaningful_words(words_b_head_all)
             len_b_m = len(words_b_m)
 
@@ -378,14 +461,14 @@ def _retake_pass(words_list, keep_flags, enable_guard_words=True, custom_guard_w
             cut_end_pos = len(utt_a)
 
             if len_a_m >= 1 and len_b_m >= 1:
-                matcher = difflib.SequenceMatcher(None, words_a_m, words_b_m, autojunk=False)
+                matcher = difflib.SequenceMatcher(None, words_a_m_cmp, words_b_m, autojunk=False)
                 matching_blocks = [b for b in matcher.get_matching_blocks() if b.size > 0]
                 meaningful_match = sum(b.size for b in matching_blocks)
                 coverage_a_m = meaningful_match / len_a_m if len_a_m > 0 else 0
 
                 matched_m_words = []
                 for b in matching_blocks:
-                    matched_m_words.extend(words_a_m[b.a:b.a + b.size])
+                    matched_m_words.extend(words_a_m_cmp[b.a:b.a + b.size])
                 matched_core_words = get_core_content_words(matched_m_words)
 
                 # Điểm khớp đầu tiên trong câu B phải nằm ở phần đầu câu B (b.b <= 3)
@@ -467,6 +550,30 @@ def _retake_pass(words_list, keep_flags, enable_guard_words=True, custom_guard_w
                                         is_retake = True
                                         break
 
+                # LUẬT 2B: Bắt pha nói vấp giữa từ hoặc bỏ lửng cụm danh từ (VD: "2 quạt kim loại Aero" -> "Thì Acer họ đã sử dụng 2 quạt kim loại AeroBlade 3D")
+                is_aborted_retake = False
+                if not is_retake and 2 <= len(words_a_all) <= 9 and time_gap <= 12.0 and len(words_b_all) >= len(words_a_all):
+                    canon_a_tail = _canonicalize_pair_sequences(words_a_all, words_b_head_all, allow_last_prefix=True)
+                    tail_overlap = 0
+                    tail_core = []
+                    for wa in canon_a_tail:
+                        if wa in words_b_head_all:
+                            tail_overlap += 1
+                            if wa not in COMMON_WORDS and wa not in FRAME_AND_CONNECTOR_WORDS and len(wa) > 1:
+                                tail_core.append(wa)
+                    last_matched_fuzzy = (
+                        len(words_a_all[-1]) >= 2
+                        and any(words_fuzzy_match(words_a_all[-1], wb, allow_prefix=True) for wb in words_b_head_all)
+                    )
+                    if (
+                        last_matched_fuzzy
+                        and len(tail_core) >= 2
+                        and tail_overlap >= max(2, len(words_a_all) - 1)
+                    ):
+                        is_retake = True
+                        is_aborted_retake = True
+                        matched_m_words = get_meaningful_words(canon_a_tail)
+
                 if is_retake:
                     # Kiểm tra Guard Words & Cấu trúc song song / đối lập
                     if is_parallel_or_contrastive(words_a_all, words_b_all):
@@ -478,7 +585,9 @@ def _retake_pass(words_list, keep_flags, enable_guard_words=True, custom_guard_w
                 if is_retake:
                     # Tìm điểm bắt đầu cắt trong utt_a
                     first_match_pos = None
-                    if (
+                    if is_aborted_retake:
+                        first_match_pos = 0
+                    elif (
                         words_a_all[0] == words_b_all[0]
                         or words_a_all[0] == words_b_cmp[0]
                         or (
@@ -680,7 +789,7 @@ def _intra_pass(words_list, keep_flags, enable_guard_words=True, custom_guard_wo
                 max_start_b = min(start_a + K + allowed_gap_words + 1, n_valid - K + 1)
                 for start_b in range(start_a + K, max_start_b):
                     gram_b = tuple(utt_words_all[start_b:start_b + K])
-                    if gram_a != gram_b:
+                    if not _grams_match_fuzzy(gram_a, gram_b, allow_last_prefix=(K >= 3)):
                         continue
 
                     # Nếu (start_a, start_b) chỉ là phần đuôi của một cụm K+1 lớn hơn (utt_words_all[start_a - 1] == utt_words_all[start_b - 1])
@@ -1148,13 +1257,14 @@ def build_keep_segments(words_list, keep_flags, video_duration, padding=0.25, si
 
 class NLPProcessor:
     def __init__(self, filler_words=None):
-        if filler_words is None:
-            self.filler_words = {
-                "ừ", "ờ", "à", "ừm", "ờm", "uh", "um", "ah", "uhm", "ohm",
-                "yep", "nhỉ", "nhá", "nè", "dạ", "vâng"
-            }
-        else:
-            self.filler_words = set(filler_words)
+        self.custom_fillers = set()
+        if filler_words:
+            if isinstance(filler_words, str):
+                parsed = [normalize_text(x) for x in re.split(r"[,;]+", filler_words) if normalize_text(x)]
+            else:
+                parsed = [normalize_text(str(x)) for x in filler_words if normalize_text(str(x))]
+            self.custom_fillers = set(parsed)
+        self.filler_words = PURE_HESITATION_FILLERS | CONTEXT_DISCOURSE_PARTICLES | self.custom_fillers
 
     def process_transcript(self, words_list, video_duration, settings):
         silence_threshold = settings.get("silence_threshold", 1.0)
@@ -1171,13 +1281,32 @@ class NLPProcessor:
         n_words = len(words_list)
         keep_flags = [True] * n_words
 
-        # ── BƯỚC 1: Từ đệm (fillers) ──────────────────────────────────────────
+        # ── BƯỚC 1: Từ đệm (fillers) có phân biệt ngữ cảnh âm học ──────────────
         if remove_fillers:
             for i, w in enumerate(words_list):
                 norm = normalize_text(w["word"])
-                if norm in self.filler_words:
+                if not norm:
+                    continue
+                if norm in PURE_HESITATION_FILLERS or norm in self.custom_fillers:
                     keep_flags[i] = False
                     w["reason_cut"] = "filler"
+                elif norm in CONTEXT_DISCOURSE_PARTICLES:
+                    gap_before = (w["start"] - words_list[i - 1]["end"]) if i > 0 else 9.9
+                    gap_after = (words_list[i + 1]["start"] - w["end"]) if i < n_words - 1 else 9.9
+                    w_dur = max(0.0, float(w.get("end", 0.0)) - float(w.get("start", 0.0)))
+
+                    # Bảo vệ tiểu từ kết thúc câu nói trôi chảy ("đáng tiền nhỉ?", "thử xem nhá.")
+                    if norm in {"nhỉ", "nhá", "nè", "dạ", "vâng"} and i > 0 and gap_before < 0.14 and (
+                        gap_after >= 0.20 or has_sentence_punct(w["word"])
+                    ):
+                        continue
+
+                    # Chỉ cắt tiểu từ nếu đứng cô lập giữa hai khoảng nghỉ hoặc bị kéo dài ấp úng
+                    is_isolated = gap_before >= 0.16 and gap_after >= 0.16
+                    is_stretched_stall = gap_before >= 0.18 and w_dur >= 0.34 and gap_after >= 0.08
+                    if is_isolated or is_stretched_stall:
+                        keep_flags[i] = False
+                        w["reason_cut"] = "filler"
 
         # ── BƯỚC 2: Lặp từ đơn liền kề ("mình mình") ─────────────────────────
         if remove_word_repetitions:

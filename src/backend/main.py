@@ -20,7 +20,7 @@ from nlp_processor import NLPProcessor
 from video_processor import VideoProcessor
 from llm_processor import LLMProcessor
 from broll_processor import BRollProcessor
-from nle_exporter import generate_capcut_draft, generate_filmora_project
+from nle_exporter import generate_capcut_draft, generate_filmora_project, generate_fcp7_xml
 
 def send_ipc(msg_type, **kwargs):
     """Gửi tin nhắn dạng JSON tới Electron qua stdout."""
@@ -32,7 +32,7 @@ def progress_callback_wrapper(message, progress=0):
 
 def main():
     parser = argparse.ArgumentParser(description="Auto Cut Video Backend CLI Sidecar")
-    parser.add_argument("--action", required=True, choices=["analyze", "process", "detect_gpu", "probe", "analyze_broll", "probe_broll", "export_capcut", "export_filmora", "generate_proxy", "generate_filmstrip", "detect_ai_hardware"], help="Hành động cần thực hiện")
+    parser.add_argument("--action", required=True, choices=["analyze", "process", "detect_gpu", "probe", "analyze_broll", "probe_broll", "export_capcut", "export_filmora", "export_premiere_xml", "generate_proxy", "generate_filmstrip", "detect_ai_hardware"], help="Hành động cần thực hiện")
     parser.add_argument("--input", help="Đường dẫn file video đầu vào")
     parser.add_argument("--output", help="Đường dẫn file video đầu ra (cho action process)")
     parser.add_argument("--cuts", help="Đường dẫn file JSON chứa danh sách cuts")
@@ -49,7 +49,7 @@ def main():
 
         # Kiểm tra tính hợp lệ của input
         actual_input = args.input or settings.get("videoPath") or settings.get("inputPath")
-        no_input_actions = ["analyze_broll", "export_capcut", "export_filmora", "detect_ai_hardware", "detect_gpu"]
+        no_input_actions = ["analyze_broll", "export_capcut", "export_filmora", "export_premiere_xml", "detect_ai_hardware", "detect_gpu"]
         
         if not actual_input and args.action not in no_input_actions:
             send_ipc("error", message="Thiếu tham số --input cho hành động này.")
@@ -259,11 +259,63 @@ def main():
                      project_name=os.path.basename(wfp_path))
             return
 
+        # Action: Export Premiere / DaVinci Resolve XML (.xml)
+        if args.action == "export_premiere_xml":
+            video_path = actual_input or settings.get("videoPath") or settings.get("inputPath")
+            metadata = settings.get("metadata", {})
+            if not metadata or not metadata.get("duration"):
+                try:
+                    import av
+                    with av.open(video_path) as container:
+                        video_stream = next((s for s in container.streams if s.type == 'video'), None)
+                        metadata = {
+                            "duration": container.duration / 1000000.0 if container.duration else 0.0,
+                            "width": video_stream.width if video_stream else 1920,
+                            "height": video_stream.height if video_stream else 1080,
+                            "fps": float(video_stream.average_rate) if video_stream and video_stream.average_rate else 30.0,
+                        }
+                except Exception:
+                    pass
+
+            keep_segments = settings.get("keep_segments") or settings.get("keepSegments") or []
+            if not keep_segments and args.cuts and os.path.exists(args.cuts):
+                with open(args.cuts, "r", encoding="utf-8") as f:
+                    keep_segments = json.load(f)
+
+            output_xml = args.output or settings.get("output") or settings.get("output_path") or settings.get("outputPath")
+            if not output_xml:
+                send_ipc("error", message="Thiếu đường dẫn file đầu ra (.xml) cho export_premiere_xml.")
+                sys.exit(1)
+
+            broll_segments = settings.get("broll_segments") or settings.get("brollSegments") or settings.get("brollPlacements") or []
+
+            is_cut_preview = settings.get("is_cut_preview")
+            if is_cut_preview is None:
+                is_cut_preview = settings.get("isCutPreview")
+            if is_cut_preview is None:
+                is_cut_preview = settings.get("preview_mode")
+            if is_cut_preview is None:
+                is_cut_preview = settings.get("previewMode", True)
+
+            broll_clips = settings.get("broll_clips") or settings.get("brollClips") or settings.get("all_media_items") or []
+
+            xml_path = generate_fcp7_xml(
+                video_path=video_path,
+                metadata=metadata,
+                keep_segments=keep_segments,
+                output_xml_path=output_xml,
+                broll_segments=broll_segments,
+                is_cut_preview=is_cut_preview,
+                broll_clips=broll_clips
+            )
+            send_ipc("result", output_path=xml_path, project_name=os.path.basename(xml_path))
+            return
+
         # Action: Analyze
         if args.action == "analyze":
             # 1. Khởi tạo AudioProcessor
             model_size = settings.get("model_size", "turbo")
-            device = "cuda" if settings.get("use_gpu", True) else "cpu"
+            device = "cpu" if (settings.get("gpu") == "cpu" or not settings.get("use_gpu", True)) else "auto"
             
             ap = AudioProcessor(model_size=model_size, device=device)
             
@@ -287,7 +339,7 @@ def main():
             try:
                 llm = LLMProcessor(
                     api_key=api_key,
-                    engine=nlp_engine if nlp_engine in ["gemini", "openai"] else "gemini",
+                    engine=nlp_engine if nlp_engine in ["gemini", "openai", "local"] else "gemini",
                     model=llm_model,
                     custom_prompt=custom_prompt
                 )

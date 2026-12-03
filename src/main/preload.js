@@ -1,6 +1,16 @@
-const { contextBridge, ipcRenderer } = require('electron');
+const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
 contextBridge.exposeInMainWorld('electronAPI', {
+  getPathForFile: (file) => {
+    try {
+      if (webUtils && typeof webUtils.getPathForFile === 'function') {
+        const p = webUtils.getPathForFile(file);
+        if (p) return p;
+      }
+    } catch (_) {}
+    return (file && file.path) ? file.path : '';
+  },
+  resolveDroppedPaths: (paths, mode) => ipcRenderer.invoke('resolve-dropped-paths', { paths, mode }),
   selectVideo: () => ipcRenderer.invoke('select-video'),
   selectOutput: (defaultName) => ipcRenderer.invoke('select-output', defaultName),
   exportSrt: (payload) => ipcRenderer.invoke('export-srt', payload),
@@ -43,6 +53,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   selectBrollVideos: () => ipcRenderer.invoke('select-broll-videos'),
   selectBrollFolder: (folderPath) => ipcRenderer.invoke('select-broll-folder', folderPath),
   scanBrollFolder: (folderPath) => ipcRenderer.invoke('select-broll-folder', folderPath),
+  showSaveDialog: (options) => ipcRenderer.invoke('show-save-dialog', options),
+  exportVideoWithBroll: (payload) => ipcRenderer.invoke('export-video-with-broll', payload),
   analyzeBroll: (payload) => ipcRenderer.invoke('analyze-broll', payload),
   generateBrollThumbnail: (payload) => ipcRenderer.invoke('generate-broll-thumbnail', payload),
   generateProxy: (videoPath) => ipcRenderer.invoke('generate-proxy', videoPath),

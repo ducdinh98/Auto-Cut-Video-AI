@@ -1,7 +1,7 @@
 import { app, BrowserWindow, ipcMain, dialog, shell } from 'electron';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { spawn, exec } from 'child_process';
+import { spawn, exec, execFile } from 'child_process';
 import fs from 'fs';
 import crypto from 'crypto';
 import zlib from 'zlib';
@@ -124,6 +124,32 @@ app.commandLine.appendSwitch('disable-gpu-sandbox');
 let mainWindow = null;
 let activePythonProcess = null;
 
+function resolveCacheDir() {
+  let base = process.env.AUTOCUT_CACHE_DIR;
+  if (!base) {
+    if (process.env.XDG_CACHE_HOME) {
+      base = path.join(process.env.XDG_CACHE_HOME, 'autocut');
+    } else if (fs.existsSync('D:\\cache')) {
+      base = 'D:\\cache\\autocut';
+    } else {
+      base = path.join(app.getPath('temp'), 'autocut_cache');
+    }
+  }
+  try {
+    fs.mkdirSync(base, { recursive: true });
+    fs.mkdirSync(path.join(base, 'temp'), { recursive: true });
+  } catch (e) {}
+  return base;
+}
+
+function safeSend(channel, payload) {
+  try {
+    if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents && !mainWindow.webContents.isDestroyed()) {
+      mainWindow.webContents.send(channel, payload);
+    }
+  } catch (e) {}
+}
+
 function getBackendConfig() {
   const isPackaged = app.isPackaged;
   let pythonExe = 'python';
@@ -165,7 +191,8 @@ function getBackendConfig() {
     }
   }
 
-  const env = { ...process.env, PYTHONIOENCODING: 'utf-8' };
+  const cacheDir = resolveCacheDir();
+  const env = { ...process.env, PYTHONIOENCODING: 'utf-8', AUTOCUT_CACHE_DIR: cacheDir };
   if (ffmpegDir) {
     env.FFMPEG_BIN = ffmpegDir;
     env.PATH = `${ffmpegDir}${path.delimiter}${env.PATH || ''}`;
@@ -174,8 +201,8 @@ function getBackendConfig() {
     env.MODELS_DIR = modelsDir;
   }
 
-  logMsg(`[BackendConfig] isPackaged=${isPackaged}, python=${pythonExe}, script=${scriptPath}, ffmpeg=${ffmpegDir}, models=${modelsDir}`);
-  return { pythonExe, scriptPath, env };
+  logMsg(`[BackendConfig] isPackaged=${isPackaged}, python=${pythonExe}, script=${scriptPath}, ffmpeg=${ffmpegDir}, models=${modelsDir}, cache=${cacheDir}`);
+  return { pythonExe, scriptPath, ffmpegDir, modelsDir, cacheDir, env };
 }
 
 function createWindow() {
@@ -193,7 +220,7 @@ function createWindow() {
     height: 800,
     minWidth: 1024,
     minHeight: 700,
-    title: "Auto Cut Video",
+    title: "Auto Cut Video AI v0.3.6-peta",
     icon: appIcon,
     frame: true, // Giữ lại frame chuẩn Windows
     center: true,
@@ -274,13 +301,17 @@ function createWindow() {
 
 function killActivePythonProcess() {
   if (activePythonProcess) {
+    const proc = activePythonProcess;
+    activePythonProcess = null;
     try {
-      activePythonProcess.kill('SIGINT');
-      logMsg('Killed active Python backend process.');
+      if (process.platform === 'win32' && proc.pid) {
+        execFile('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { windowsHide: true }, () => {});
+      }
+      proc.kill('SIGINT');
+      logMsg('Killed active Python backend process tree (PID: ' + proc.pid + ').');
     } catch (e) {
       logMsg('Failed to kill Python process: ' + e);
     }
-    activePythonProcess = null;
   }
 }
 
@@ -312,30 +343,94 @@ app.on('quit', (e, code) => {
 
 // --- IPC IPC IPC ---
 
-// 1. Chọn video hoặc audio đầu vào
+// 1. Chọn video hoặc audio đầu vào (hỗ trợ chọn 1 hoặc nhiều file cùng lúc)
 ipcMain.handle('select-video', async () => {
   const result = await dialog.showOpenDialog(mainWindow, {
-    title: "Chọn file Video hoặc Audio cần xử lý",
+    title: "Chọn một hoặc nhiều file Video / Audio cần xử lý",
     filters: [
       { name: "Tất cả file Media", extensions: ["mp4", "mov", "mkv", "avi", "webm", "m4v", "mp3", "wav", "m4a", "flac", "aac", "ogg", "wma"] },
       { name: "File Video", extensions: ["mp4", "mov", "mkv", "avi", "webm", "m4v"] },
       { name: "File Audio", extensions: ["mp3", "wav", "m4a", "flac", "aac", "ogg", "wma"] }
     ],
-    properties: ['openFile']
+    properties: ['openFile', 'multiSelections']
   });
 
   if (result.canceled || result.filePaths.length === 0) {
     return null;
   }
 
-  const filePath = result.filePaths[0];
-  const stats = fs.statSync(filePath);
-  
-  return {
-    path: filePath,
-    name: path.basename(filePath),
-    size: stats.size
+  const items = [];
+  for (const fp of result.filePaths) {
+    try {
+      const stats = fs.statSync(fp);
+      items.push({
+        path: fp,
+        name: path.basename(fp),
+        size: stats.size
+      });
+    } catch (_) {}
+  }
+  if (items.length === 0) return null;
+  return { ...items[0], items };
+});
+
+// 1.1. Phân giải danh sách file & thư mục kéo-thả vào ứng dụng
+ipcMain.handle('resolve-dropped-paths', async (event, payload = {}) => {
+  const rawPaths = Array.isArray(payload.paths) ? payload.paths : [];
+  const mode = payload.mode || 'media';
+  const videoExts = new Set(['.mp4', '.mov', '.mkv', '.avi', '.webm', '.m4v']);
+  const audioExts = new Set(['.mp3', '.wav', '.m4a', '.flac', '.aac', '.ogg', '.wma']);
+  const allowed = mode === 'broll' ? videoExts : new Set([...videoExts, ...audioExts]);
+
+  const results = [];
+  const seen = new Set();
+
+  const addFileIfAllowed = (fp) => {
+    try {
+      const resolved = path.resolve(fp);
+      const norm = resolved.toLowerCase();
+      if (seen.has(norm)) return;
+      const st = fs.statSync(resolved);
+      if (!st.isFile()) return;
+      const ext = path.extname(resolved).toLowerCase();
+      if (!allowed.has(ext)) return;
+      seen.add(norm);
+      results.push({
+        path: resolved,
+        name: path.basename(resolved),
+        size: st.size
+      });
+    } catch (_) {}
   };
+
+  const scanDir = (dirPath, depth) => {
+    try {
+      const entries = fs.readdirSync(dirPath, { withFileTypes: true })
+        .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
+      for (const ent of entries) {
+        const full = path.join(dirPath, ent.name);
+        if (ent.isFile()) {
+          addFileIfAllowed(full);
+        } else if (ent.isDirectory() && depth < 1) {
+          scanDir(full, depth + 1);
+        }
+      }
+    } catch (_) {}
+  };
+
+  for (const p of rawPaths) {
+    if (!p || typeof p !== 'string') continue;
+    try {
+      const st = fs.statSync(p);
+      if (st.isFile()) {
+        addFileIfAllowed(p);
+      } else if (st.isDirectory()) {
+        scanDir(p, 0);
+      }
+    } catch (_) {}
+  }
+
+  return results;
 });
 
 // 2. Chọn đường dẫn lưu file kết quả (Video hoặc Audio)
@@ -427,11 +522,28 @@ function mapTimeToSequence(timeSec, keepSegments) {
   return seqSec;
 }
 
-// 2.6.1. Xuất Timeline sang Adobe Premiere Pro / DaVinci Resolve (.xml)
+// 2.6.0. Hộp thoại chọn nơi lưu file dùng chung
+ipcMain.handle('show-save-dialog', async (event, opts = {}) => {
+  let defaultPath = opts.defaultPath || path.join(app.getPath('downloads'), 'output.mp4');
+  if (defaultPath && !path.isAbsolute(defaultPath)) {
+    defaultPath = path.join(app.getPath('downloads'), defaultPath);
+  }
+  const result = await dialog.showSaveDialog(mainWindow, {
+    title: opts.title || 'Lưu file',
+    defaultPath,
+    filters: opts.filters || [{ name: 'All Files', extensions: ['*'] }]
+  });
+  if (result.canceled || !result.filePath) {
+    return null;
+  }
+  return result.filePath;
+});
+
+// 2.6.1. Xuất Timeline sang Adobe Premiere Pro / DaVinci Resolve (.xml) qua Python NLE Exporter
 ipcMain.handle('export-premiere-xml', async (event, payload = {}) => {
   const videoPath = payload.videoPath || payload.inputPath;
   const metadata = payload.metadata || {};
-  let keepSegments = payload.keepSegments || [];
+  const keepSegments = payload.keepSegments || [];
   const defaultName = payload.defaultName || (videoPath ? path.basename(videoPath) : 'sequence');
   const brollSegments = payload.brollSegments || payload.brollPlacements || [];
   const brollClips = payload.brollClips || [];
@@ -452,162 +564,148 @@ ipcMain.handle('export-premiere-xml', async (event, payload = {}) => {
   }
 
   try {
-    const durSec = Number(metadata?.duration) || (keepSegments.length > 0 ? Math.max(...keepSegments.map(s => s.end)) : 100);
-    if (!isCutPreview) {
-      keepSegments = [{ start: 0, end: durSec }];
-    }
-    const fps = Math.round(Number(metadata?.fps) || 30);
-    const width = Number(metadata?.width) || 1080;
-    const height = Number(metadata?.height) || 1920;
-    const absPath = path.resolve(videoPath).replace(/\\/g, '/');
-    const pathUrl = `file://localhost/${encodeURI(absPath)}`;
-    const fileName = path.basename(videoPath);
-    const srcTotalFrames = Math.round((Number(metadata?.duration) || 0) * fps) || 100000;
-
-    let totalSeqFrames = 0;
-    const vClips = [];
-    const aClips = [];
-
-    keepSegments.forEach((seg, idx) => {
-      const inFrame = Math.max(0, Math.round(seg.start * fps));
-      const outFrame = Math.max(inFrame + 1, Math.round(seg.end * fps));
-      const dur = outFrame - inFrame;
-      const startFrame = totalSeqFrames;
-      const endFrame = totalSeqFrames + dur;
-      totalSeqFrames += dur;
-
-      vClips.push(`          <clipitem id="clipitem-v-${idx + 1}">
-            <name>${fileName}</name>
-            <duration>${srcTotalFrames}</duration>
-            <rate><timebase>${fps}</timebase><ntsc>FALSE</ntsc></rate>
-            <start>${startFrame}</start>
-            <end>${endFrame}</end>
-            <in>${inFrame}</in>
-            <out>${outFrame}</out>
-            <file id="file-1">
-              <name>${fileName}</name>
-              <pathurl>${pathUrl}</pathurl>
-              <rate><timebase>${fps}</timebase><ntsc>FALSE</ntsc></rate>
-              <duration>${srcTotalFrames}</duration>
-              <media>
-                <video><samplecharacteristics><width>${width}</width><height>${height}</height></samplecharacteristics></video>
-                <audio><samplecharacteristics><depth>16</depth><samplerate>48000</samplerate></samplecharacteristics><channelcount>2</channelcount></audio>
-              </media>
-            </file>
-          </clipitem>`);
-
-      aClips.push(`          <clipitem id="clipitem-a-${idx + 1}">
-            <name>${fileName}</name>
-            <duration>${srcTotalFrames}</duration>
-            <rate><timebase>${fps}</timebase><ntsc>FALSE</ntsc></rate>
-            <start>${startFrame}</start>
-            <end>${endFrame}</end>
-            <in>${inFrame}</in>
-            <out>${outFrame}</out>
-            <file id="file-1"/>
-            <sourcetrack><mediatype>audio</mediatype><trackindex>1</trackindex></sourcetrack>
-          </clipitem>`);
+    const res = await runPythonExport('export_premiere_xml', ['--output', filePath], {
+      videoPath,
+      metadata,
+      keep_segments: keepSegments,
+      output_path: filePath,
+      broll_segments: brollSegments,
+      broll_clips: brollClips,
+      is_cut_preview: isCutPreview
     });
-
-    let brollTrackXml = '';
-    if (brollSegments && brollSegments.length > 0) {
-      const brollVClips = [];
-      brollSegments.forEach((broll, bIdx) => {
-        const bPath = broll.path;
-        if (!bPath || !fs.existsSync(bPath)) return;
-        const bName = path.basename(bPath);
-        const bAbsPath = path.resolve(bPath).replace(/\\/g, '/');
-        const bPathUrl = `file://localhost/${encodeURI(bAbsPath)}`;
-        const bFileId = `file-broll-${bIdx + 1}`;
-
-        const bStartSec = mapTimeToSequence(Number(broll.start) || 0, keepSegments);
-        const bEndSec = mapTimeToSequence(Number(broll.end) || 0, keepSegments);
-        const bDurSec = bEndSec - bStartSec;
-        if (bDurSec <= 0.05) return;
-
-        const bStartFrame = Math.round(bStartSec * fps);
-        const bEndFrame = Math.round(bEndSec * fps);
-        const bDurFrames = bEndFrame - bStartFrame;
-        const bInFrame = Math.round((Number(broll.broll_start) || 0) * fps);
-        const bOutFrame = bInFrame + bDurFrames;
-        const bTotalFrames = Math.max(bOutFrame, Math.round((Number(broll.duration) || 10) * fps));
-
-        brollVClips.push(`          <clipitem id="clipitem-broll-${bIdx + 1}">
-            <name>${bName}</name>
-            <duration>${bTotalFrames}</duration>
-            <rate><timebase>${fps}</timebase><ntsc>FALSE</ntsc></rate>
-            <start>${bStartFrame}</start>
-            <end>${bEndFrame}</end>
-            <in>${bInFrame}</in>
-            <out>${bOutFrame}</out>
-            <file id="${bFileId}">
-              <name>${bName}</name>
-              <pathurl>${bPathUrl}</pathurl>
-              <rate><timebase>${fps}</timebase><ntsc>FALSE</ntsc></rate>
-              <duration>${bTotalFrames}</duration>
-              <media>
-                <video><samplecharacteristics><width>${width}</width><height>${height}</height></samplecharacteristics></video>
-              </media>
-            </file>
-          </clipitem>`);
-      });
-
-      if (brollVClips.length > 0) {
-        brollTrackXml = `\n        <track>\n${brollVClips.join('\n')}\n        </track>`;
-      }
-    }
-
-    const xml = `<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE xmeml>
-<xmeml version="4">
-  <sequence id="sequence-1">
-    <name>AutoCut_${nameWithoutExt}</name>
-    <duration>${totalSeqFrames}</duration>
-    <rate><timebase>${fps}</timebase><ntsc>FALSE</ntsc></rate>
-    <timecode><rate><timebase>${fps}</timebase><ntsc>FALSE</ntsc></rate><string>00:00:00:00</string><frame>0</frame><displayformat>NDF</displayformat></timecode>
-    <media>
-      <video>
-        <format>
-          <samplecharacteristics>
-            <rate><timebase>${fps}</timebase><ntsc>FALSE</ntsc></rate>
-            <width>${width}</width>
-            <height>${height}</height>
-            <pixelaspectratio>square</pixelaspectratio>
-          </samplecharacteristics>
-        </format>
-        <track>
-${vClips.join('\n')}
-        </track>${brollTrackXml}
-      </video>
-      <audio>
-        <format>
-          <samplecharacteristics><depth>16</depth><samplerate>48000</samplerate></samplecharacteristics>
-        </format>
-        <track>
-${aClips.join('\n')}
-        </track>
-      </audio>
-    </media>
-  </sequence>
-</xmeml>`;
-
-    fs.writeFileSync(filePath, xml, 'utf-8');
-    return { outputPath: filePath };
+    return { outputPath: res.output_path || filePath };
   } catch (err) {
     throw new Error(`Lỗi khi tạo file Premiere XML: ${err.message}`);
   }
 });
 
+// 2.6.1b. Xuất Video Final kèm B-Roll (Multi-track overlay render via FFmpeg)
+ipcMain.handle('export-video-with-broll', async (event, payload = {}) => {
+  killActivePythonProcess();
+
+  const videoPath = payload.inputPath || payload.videoPath;
+  const outputPath = payload.outputPath;
+  const brollPlacements = payload.brollPlacements || [];
+  let keepSegments = payload.keepSegments || [];
+
+  if (!videoPath || !outputPath) {
+    throw new Error('Thiếu đường dẫn video đầu vào hoặc đầu ra.');
+  }
+
+  if (!keepSegments || keepSegments.length === 0) {
+    let dur = 100.0;
+    try {
+      const { pythonExe, scriptPath, env } = getBackendConfig();
+      const probed = await new Promise((resolve) => {
+        execFile(pythonExe, [scriptPath, '--action', 'probe', '--input', videoPath], { env, windowsHide: true }, (err, stdout) => {
+          if (!err && stdout) {
+            for (const line of stdout.trim().split('\n')) {
+              if (line.trim().startsWith('{')) {
+                try {
+                  const obj = JSON.parse(line.trim());
+                  if (obj.type === 'result' && obj.metadata?.duration) {
+                    resolve(Number(obj.metadata.duration));
+                    return;
+                  }
+                } catch (_) {}
+              }
+            }
+          }
+          resolve(null);
+        });
+      });
+      if (probed && probed > 0) dur = probed;
+    } catch (_) {}
+    keepSegments = [{ start: 0, end: dur }];
+  }
+
+  const procSettings = {
+    ...(payload.settings || {}),
+    burn_only: false,
+    broll_segments: brollPlacements,
+    mute_broll: payload.muteBroll !== false,
+    subtitle_settings: payload.subtitleSettings || {},
+    words: payload.words || []
+  };
+
+  return new Promise((resolve, reject) => {
+    const { pythonExe, scriptPath, cacheDir, env } = getBackendConfig();
+    const uid = `${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
+    const settingsPath = path.join(cacheDir, 'temp', `autocut_broll_settings_${uid}.json`);
+    const cutsPath = path.join(cacheDir, 'temp', `autocut_broll_cuts_${uid}.json`);
+
+    const cleanup = () => {
+      try { fs.unlinkSync(settingsPath); } catch (_) {}
+      try { fs.unlinkSync(cutsPath); } catch (_) {}
+    };
+
+    fs.writeFileSync(settingsPath, JSON.stringify(procSettings, null, 2), 'utf-8');
+    fs.writeFileSync(cutsPath, JSON.stringify(keepSegments, null, 2), 'utf-8');
+
+    const child = spawn(pythonExe, [
+      scriptPath,
+      '--action', 'process',
+      '--input', videoPath,
+      '--output', outputPath,
+      '--cuts', cutsPath,
+      '--settings', settingsPath
+    ], { env });
+
+    activePythonProcess = child;
+    let buffer = '';
+
+    child.stdout.on('data', (data) => {
+      buffer += data.toString();
+      const lines = buffer.split('\n');
+      buffer = lines.pop();
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        try {
+          const p = JSON.parse(line);
+          if (p.type === 'progress') {
+            safeSend('processing-progress', { percent: p.percent, message: p.message });
+          } else if (p.type === 'error') {
+            cleanup();
+            activePythonProcess = null;
+            reject(new Error(p.message));
+          }
+        } catch (_) {
+          safeSend('processing-raw-log', line);
+        }
+      }
+    });
+
+    child.stderr.on('data', (data) => {
+      safeSend('processing-raw-log', data.toString());
+    });
+
+    child.on('close', (code) => {
+      activePythonProcess = null;
+      cleanup();
+      if (code === 0) {
+        resolve({ outputPath });
+      } else {
+        reject(new Error(`Tiến trình xuất video B-Roll thoát với mã lỗi: ${code}`));
+      }
+    });
+
+    child.on('error', (err) => {
+      activePythonProcess = null;
+      cleanup();
+      reject(err);
+    });
+  });
+});
+
 // Helper thực thi CLI python cho export dự án NLE
 function runPythonExport(action, args = [], payload = null) {
   return new Promise((resolve, reject) => {
-    const { pythonExe, scriptPath, env } = getBackendConfig();
-    const tempDir = app.getPath('temp');
+    const { pythonExe, scriptPath, cacheDir, env } = getBackendConfig();
     let settingsPath = null;
     const cmdArgs = [scriptPath, '--action', action, ...args];
 
     if (payload) {
-      settingsPath = path.join(tempDir, `autocut_export_${action}_${Date.now()}_${Math.random().toString(36).substring(7)}.json`);
+      settingsPath = path.join(cacheDir, 'temp', `autocut_export_${action}_${Date.now()}_${Math.random().toString(36).substring(7)}.json`);
       fs.writeFileSync(settingsPath, JSON.stringify(payload, null, 2), 'utf-8');
       cmdArgs.push('--settings', settingsPath);
     }
@@ -768,8 +866,8 @@ ipcMain.handle('export-filmora-project', async (event, payload = {}) => {
   }
 });
 
-// 2.6.3. Xuất file CMX 3600 EDL (*.edl)
-ipcMain.handle('export-edl', async (event, { videoPath, metadata, keepSegments, defaultName }) => {
+// 2.6.3b. Xuất file CMX 3600 EDL (*.edl)
+ipcMain.handle('export-edl', async (event, { videoPath, metadata, keepSegments, defaultName, isCutPreview = true } = {}) => {
   const nameWithoutExt = defaultName ? path.basename(defaultName, path.extname(defaultName)) : 'sequence';
   const result = await dialog.showSaveDialog(mainWindow, {
     title: "Lưu file EDL CMX 3600 (*.edl)",
@@ -782,6 +880,10 @@ ipcMain.handle('export-edl', async (event, { videoPath, metadata, keepSegments, 
 
   try {
     const fps = Math.round(Number(metadata?.fps) || 30);
+    const durSec = Number(metadata?.duration) || (keepSegments && keepSegments.length > 0 ? Math.max(...keepSegments.map(s => s.end)) : 100);
+    const activeSegments = (!isCutPreview || !keepSegments || keepSegments.length === 0)
+      ? [{ start: 0, end: durSec }]
+      : keepSegments;
     const fileName = path.basename(videoPath);
     const toTc = (sec) => {
       const totalFrames = Math.round(sec * fps);
@@ -799,7 +901,7 @@ ipcMain.handle('export-edl', async (event, { videoPath, metadata, keepSegments, 
     ];
 
     let totalRecSec = 0;
-    keepSegments.forEach((seg, idx) => {
+    activeSegments.forEach((seg, idx) => {
       const dur = seg.end - seg.start;
       const srcIn = toTc(seg.start);
       const srcOut = toTc(seg.end);
@@ -971,9 +1073,9 @@ ipcMain.handle('start-analysis', async (event, { videoPath, settings }) => {
   killActivePythonProcess();
 
   return new Promise((resolve, reject) => {
-    const { pythonExe, scriptPath, env } = getBackendConfig();
-    const tempDir = app.getPath('temp');
-    const settingsPath = path.join(tempDir, 'autocut_settings.json');
+    const { pythonExe, scriptPath, cacheDir, env } = getBackendConfig();
+    const uid = `${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
+    const settingsPath = path.join(cacheDir, 'temp', `autocut_settings_${uid}.json`);
 
     // Ghi settings ra file tạm
     fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2), 'utf-8');
@@ -1000,7 +1102,7 @@ ipcMain.handle('start-analysis', async (event, { videoPath, settings }) => {
         try {
           const payload = JSON.parse(line);
           if (payload.type === 'progress') {
-            mainWindow.webContents.send('analysis-progress', {
+            safeSend('analysis-progress', {
               percent: payload.percent,
               message: payload.message
             });
@@ -1016,13 +1118,13 @@ ipcMain.handle('start-analysis', async (event, { videoPath, settings }) => {
           }
         } catch (e) {
           // Ghi log raw từ python nếu không parse được JSON
-          mainWindow.webContents.send('analysis-raw-log', line);
+          safeSend('analysis-raw-log', line);
         }
       }
     });
 
     child.stderr.on('data', (data) => {
-      mainWindow.webContents.send('analysis-raw-log', data.toString());
+      safeSend('analysis-raw-log', data.toString());
     });
 
     child.on('close', (code) => {
@@ -1046,16 +1148,16 @@ ipcMain.handle('start-processing', async (event, { videoPath, keepSegments, outp
   killActivePythonProcess();
 
   return new Promise((resolve, reject) => {
-    const { pythonExe, scriptPath, env } = getBackendConfig();
-    const tempDir = app.getPath('temp');
-    const settingsPath = path.join(tempDir, 'autocut_settings.json');
-    const cutsPath = path.join(tempDir, 'autocut_cuts.json');
+    const { pythonExe, scriptPath, cacheDir, env } = getBackendConfig();
+    const uid = `${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
+    const settingsPath = path.join(cacheDir, 'temp', `autocut_settings_${uid}.json`);
+    const cutsPath = path.join(cacheDir, 'temp', `autocut_cuts_${uid}.json`);
 
     let tempThumbPath = null;
     const procSettings = { ...settings };
     if (procSettings.thumbnail_data_url) {
       try {
-        tempThumbPath = path.join(tempDir, `autocut_thumb_${Date.now()}.png`);
+        tempThumbPath = path.join(cacheDir, 'temp', `autocut_thumb_${uid}.png`);
         const base64Data = procSettings.thumbnail_data_url.replace(/^data:image\/\w+;base64,/, '');
         fs.writeFileSync(tempThumbPath, Buffer.from(base64Data, 'base64'));
         procSettings.thumbnail_path = tempThumbPath;
@@ -1099,7 +1201,7 @@ ipcMain.handle('start-processing', async (event, { videoPath, keepSegments, outp
         try {
           const payload = JSON.parse(line);
           if (payload.type === 'progress') {
-            mainWindow.webContents.send('processing-progress', {
+            safeSend('processing-progress', {
               percent: payload.percent,
               message: payload.message
             });
@@ -1109,13 +1211,13 @@ ipcMain.handle('start-processing', async (event, { videoPath, keepSegments, outp
             reject(new Error(payload.message));
           }
         } catch (e) {
-          mainWindow.webContents.send('processing-raw-log', line);
+          safeSend('processing-raw-log', line);
         }
       }
     });
 
     child.stderr.on('data', (data) => {
-      mainWindow.webContents.send('processing-raw-log', data.toString());
+      safeSend('processing-raw-log', data.toString());
     });
 
     child.on('close', (code) => {
@@ -1252,36 +1354,78 @@ ipcMain.handle('select-broll-folder', async (event, passedFolderPath) => {
   return brolls;
 });
 
-ipcMain.handle('generate-broll-thumbnail', async (event, videoPath) => {
-  try {
-    const { ffmpegDir } = getBackendConfig();
-    const ffmpegPath = ffmpegDir ? path.join(ffmpegDir, 'ffmpeg.exe') : 'ffmpeg';
-    const tempDir = app.getPath('temp');
-    const outThumb = path.join(tempDir, `broll_thumb_${Date.now()}_${Math.random().toString(36).substring(7)}.jpg`);
-
-    await new Promise((resolve) => {
-      exec(`"${ffmpegPath}" -y -ss 0.8 -i "${videoPath}" -vframes 1 -vf "scale=280:-1" -q:v 4 "${outThumb}"`, (err) => {
-        if (err) resolve(null);
-        else resolve(outThumb);
-      });
-    });
-
-    if (fs.existsSync(outThumb)) {
-      const b64 = fs.readFileSync(outThumb, 'base64');
-      try { fs.unlinkSync(outThumb); } catch (_) {}
-      return `data:image/jpeg;base64,${b64}`;
+let activeThumbWorkers = 0;
+const thumbQueue = [];
+function enqueueThumbTask(fn) {
+  return new Promise((resolve) => {
+    const run = async () => {
+      activeThumbWorkers++;
+      try {
+        resolve(await fn());
+      } catch (e) {
+        resolve(null);
+      } finally {
+        activeThumbWorkers--;
+        if (thumbQueue.length > 0) {
+          const next = thumbQueue.shift();
+          next();
+        }
+      }
+    };
+    if (activeThumbWorkers < 3) {
+      run();
+    } else {
+      thumbQueue.push(run);
     }
-  } catch (e) {
-    logMsg('[Warning] Failed to generate broll thumbnail: ' + e);
-  }
-  return null;
+  });
+}
+
+ipcMain.handle('generate-broll-thumbnail', async (event, videoPath) => {
+  return enqueueThumbTask(async () => {
+    try {
+      const { ffmpegDir, cacheDir } = getBackendConfig();
+      const ffmpegPath = ffmpegDir ? path.join(ffmpegDir, 'ffmpeg.exe') : 'ffmpeg';
+      const thumbsDir = path.join(cacheDir, 'broll_thumbs');
+      fs.mkdirSync(thumbsDir, { recursive: true });
+      const st = fs.statSync(videoPath);
+      const hash = crypto.createHash('sha256').update(`${path.resolve(videoPath)}|${st.size}|${st.mtimeMs}`).digest('hex').slice(0, 16);
+      const cachedThumb = path.join(thumbsDir, `${hash}.jpg`);
+
+      if (fs.existsSync(cachedThumb) && fs.statSync(cachedThumb).size > 512) {
+        const b64Cached = fs.readFileSync(cachedThumb, 'base64');
+        return `data:image/jpeg;base64,${b64Cached}`;
+      }
+
+      const runThumbFfmpeg = (useHwaccel) => new Promise((resolve) => {
+        const args = ['-y'];
+        if (useHwaccel) args.push('-hwaccel', 'auto');
+        args.push('-ss', '0.8', '-i', videoPath, '-frames:v', '1', '-vf', 'scale=280:-2', '-q:v', '5', cachedThumb);
+        execFile(ffmpegPath, args, { windowsHide: true }, (err) => {
+          resolve(!err && fs.existsSync(cachedThumb) && fs.statSync(cachedThumb).size > 256);
+        });
+      });
+
+      let ok = await runThumbFfmpeg(true);
+      if (!ok) {
+        ok = await runThumbFfmpeg(false);
+      }
+      if (ok) {
+        const b64 = fs.readFileSync(cachedThumb, 'base64');
+        return `data:image/jpeg;base64,${b64}`;
+      }
+    } catch (e) {
+      logMsg('[Warning] Failed to generate broll thumbnail: ' + e);
+    }
+    return null;
+  });
 });
 
 ipcMain.handle('analyze-broll', async (event, { words, brolls, brollSettings, llmApiKey, nlpEngine, llmModel }) => {
+  killActivePythonProcess();
+
   return new Promise((resolve) => {
-    const { pythonExe, scriptPath, env } = getBackendConfig();
-    const tempDir = app.getPath('temp');
-    const settingsPath = path.join(tempDir, `broll_analyze_${Date.now()}.json`);
+    const { pythonExe, scriptPath, cacheDir, env } = getBackendConfig();
+    const settingsPath = path.join(cacheDir, 'temp', `broll_analyze_${Date.now()}_${Math.random().toString(36).substring(2, 7)}.json`);
 
     const payload = {
       words: words || [],
@@ -1300,6 +1444,7 @@ ipcMain.handle('analyze-broll', async (event, { words, brolls, brollSettings, ll
       '--settings', settingsPath
     ], { env });
 
+    activePythonProcess = child;
     let stdoutData = '';
     let stderrData = '';
 
@@ -1315,9 +1460,9 @@ ipcMain.handle('analyze-broll', async (event, { words, brolls, brollSettings, ll
             if (p.type === 'progress') {
               const msg = p.message || '';
               const pct = p.percent !== undefined ? p.percent : (p.progress || 0);
-              event.sender.send('analysis-progress', { progress: pct, message: msg });
+              safeSend('analysis-progress', { percent: pct, progress: pct, message: msg });
               if (msg) {
-                event.sender.send('analysis-raw-log', msg);
+                safeSend('analysis-raw-log', msg);
               }
             }
           } catch (_) {}
@@ -1329,6 +1474,7 @@ ipcMain.handle('analyze-broll', async (event, { words, brolls, brollSettings, ll
     });
 
     child.on('close', (code) => {
+      if (activePythonProcess === child) activePythonProcess = null;
       try { fs.unlinkSync(settingsPath); } catch (_) {}
       if (code === 0) {
         try {
@@ -1355,9 +1501,10 @@ ipcMain.handle('analyze-broll', async (event, { words, brolls, brollSettings, ll
     });
 
     child.on('error', (err) => {
+      if (activePythonProcess === child) activePythonProcess = null;
       try { fs.unlinkSync(settingsPath); } catch (_) {}
       console.error("Failed to start analyze_broll process:", err);
-      resolve([]);
+      resolve({ placements: [], updatedBrolls: [], apiError: true });
     });
   });
 });
