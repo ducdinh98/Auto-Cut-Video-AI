@@ -1,5 +1,7 @@
 import os
 import sys
+import json
+import math
 import subprocess
 import shutil
 import winreg
@@ -8,6 +10,8 @@ import uuid
 
 from cache_utils import get_autocut_cache_dir, compute_file_fingerprint
 from hardware_dispatcher import probe_working_gpu_encoders, get_optimal_runtime_config
+
+_AUDIO_EXTENSIONS = ('.mp3', '.wav', '.m4a', '.flac', '.aac', '.ogg', '.wma', '.opus', '.aiff')
 
 def resolve_ffmpeg():
     """Tự động tìm kiếm và cấu hình đường dẫn FFmpeg trong PATH."""
@@ -80,6 +84,257 @@ class VideoProcessor:
 
     def check_ffmpeg(self):
         return self.ffmpeg_path is not None
+
+    def _probe_video_stream_info(self, file_path):
+        """Phát hiện video stream thực (bỏ qua file audio & ảnh bìa attached_pic), xử lý xoay khung hình."""
+        info = {"has_video": False, "width": 0, "height": 0, "fps": 30.0, "duration": 0.0}
+        if not file_path or not os.path.isfile(file_path):
+            return info
+
+        is_audio_ext = str(file_path).lower().endswith(_AUDIO_EXTENSIONS)
+        if self.ffprobe_path:
+            try:
+                cmd = [
+                    self.ffprobe_path, "-v", "quiet",
+                    "-print_format", "json",
+                    "-show_format", "-show_streams",
+                    file_path
+                ]
+                res = subprocess.run(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
+                )
+                if res.returncode == 0 and res.stdout:
+                    data = json.loads(res.stdout)
+                    fmt_dur = float((data.get("format") or {}).get("duration") or 0.0)
+                    info["duration"] = fmt_dur
+                    if not is_audio_ext:
+                        for s in data.get("streams", []):
+                            if s.get("codec_type") != "video":
+                                continue
+                            disp = s.get("disposition") or {}
+                            if disp.get("attached_pic") == 1:
+                                continue
+                            cname = str(s.get("codec_name") or "").lower()
+                            nb_frames = int(s.get("nb_frames") or 0) if str(s.get("nb_frames") or "").isdigit() else 0
+                            if cname in ("mjpeg", "png", "bmp", "webp", "gif") and nb_frames <= 1:
+                                continue
+                            w = int(s.get("width") or 0)
+                            h = int(s.get("height") or 0)
+                            if w <= 0 or h <= 0:
+                                continue
+                            rot = 0
+                            tags = s.get("tags") or {}
+                            if "rotate" in tags:
+                                try:
+                                    rot = int(float(tags["rotate"]))
+                                except Exception:
+                                    rot = 0
+                            if rot == 0:
+                                for sd in s.get("side_data_list") or []:
+                                    if "rotation" in sd:
+                                        try:
+                                            rot = int(float(sd["rotation"]))
+                                            break
+                                        except Exception:
+                                            pass
+                            if abs(rot) in (90, 270):
+                                w, h = h, w
+                            w = max(2, (w // 2) * 2)
+                            h = max(2, (h // 2) * 2)
+                            fps_val = 30.0
+                            fr = s.get("avg_frame_rate") or s.get("r_frame_rate") or "30/1"
+                            if "/" in str(fr):
+                                num, den = str(fr).split("/", 1)
+                                try:
+                                    if float(den) > 0 and float(num) > 0:
+                                        fps_val = float(num) / float(den)
+                                except Exception:
+                                    pass
+                            else:
+                                try:
+                                    if float(fr) > 0:
+                                        fps_val = float(fr)
+                                except Exception:
+                                    pass
+                            if fmt_dur <= 0 and s.get("duration"):
+                                try:
+                                    info["duration"] = float(s["duration"])
+                                except Exception:
+                                    pass
+                            info.update({
+                                "has_video": True,
+                                "width": w,
+                                "height": h,
+                                "fps": fps_val,
+                            })
+                            return info
+                    return info
+            except Exception:
+                pass
+
+        try:
+            import av
+            with av.open(file_path) as c:
+                if c.duration:
+                    info["duration"] = float(c.duration / 1000000.0)
+                if not is_audio_ext:
+                    for s in c.streams:
+                        if s.type != "video":
+                            continue
+                        disp = getattr(s, "disposition", None)
+                        if disp is not None:
+                            disp_val = getattr(disp, "value", disp if isinstance(disp, int) else 0)
+                            if ("attached_pic" in str(disp).lower()) or (isinstance(disp_val, int) and bool(disp_val & 0x0400)):
+                                continue
+                        cname = str(getattr(getattr(s, "codec_context", None), "name", "") or "").lower()
+                        if cname in ("mjpeg", "png", "bmp", "webp", "gif") and (getattr(s, "frames", 0) or 0) <= 1:
+                            continue
+                        w = max(2, (int(s.width or 0) // 2) * 2)
+                        h = max(2, (int(s.height or 0) // 2) * 2)
+                        if w > 0 and h > 0:
+                            info.update({
+                                "has_video": True,
+                                "width": w,
+                                "height": h,
+                                "fps": float(s.average_rate) if s.average_rate else 30.0,
+                            })
+                            return info
+        except Exception:
+            pass
+        return info
+
+    def _normalize_audio_brolls(self, active_brolls, broll_segments, total_audio_dur, probe_cache, force_full=False):
+        """
+        Chuẩn hóa danh sách B-Roll cho A-Roll chỉ có Audio:
+        - Loại bỏ chồng lấn, đóng khe hở làm tròn nhỏ (<= 0.05s).
+        - Khi force_full=True, tự động lấp kín 100% khoảng trống đầu/giữa/cuối để không có khoảng đen.
+        """
+        if total_audio_dur <= 0.01:
+            return []
+
+        def _get_dur(path):
+            if path in probe_cache and probe_cache[path].get("duration", 0) > 0:
+                return float(probe_cache[path]["duration"])
+            p_info = self._probe_video_stream_info(path)
+            probe_cache[path] = p_info
+            return float(p_info["duration"]) if p_info.get("duration", 0) > 0 else 5.0
+
+        pool = []
+        for item in (active_brolls or []):
+            p = item.get("path")
+            if p and os.path.isfile(p) and p not in pool:
+                pool.append(p)
+        for seg in (broll_segments or []):
+            p = seg.get("path")
+            if p and os.path.isfile(p) and p not in pool:
+                pool.append(p)
+
+        cleaned = []
+        prev_end = 0.0
+        for item in sorted(active_brolls or [], key=lambda x: (float(x.get("start", 0.0)), float(x.get("end", 0.0)))):
+            p = item.get("path")
+            if not p or not os.path.isfile(p):
+                continue
+            s = max(0.0, min(total_audio_dur, float(item.get("start", 0.0))))
+            e = max(0.0, min(total_audio_dur, float(item.get("end", s))))
+            src_s = float(item.get("src_start", 0.0) or 0.0)
+            if s < prev_end:
+                shift = prev_end - s
+                s = prev_end
+                src_s += shift
+            if e - s <= 0.002:
+                continue
+            f_dur = _get_dur(p)
+            dur = e - s
+            if f_dur > 0:
+                src_s = max(0.0, min(src_s, max(0.0, f_dur - dur)))
+            cleaned.append({"path": p, "start": s, "end": e, "src_start": src_s})
+            prev_end = e
+
+        if not force_full:
+            for k in range(len(cleaned) - 1):
+                gap = cleaned[k + 1]["start"] - cleaned[k]["end"]
+                if 0.0 < gap <= 0.05:
+                    f_dur = _get_dur(cleaned[k]["path"])
+                    if (cleaned[k + 1]["start"] - cleaned[k]["start"]) <= f_dur + 1e-6:
+                        cleaned[k]["end"] = cleaned[k + 1]["start"]
+                    else:
+                        cleaned[k + 1]["start"] = cleaned[k]["end"]
+            return cleaned
+
+        if not pool:
+            return cleaned
+
+        def _tile_gap(g_start, g_end, prev_path, next_path):
+            tiled = []
+            cur = g_start
+            cur_prev = prev_path
+            iters = 0
+            max_iters = max(64, int((g_end - g_start) / 0.05) + 32)
+            while g_end - cur > 0.002 and iters < max_iters:
+                iters += 1
+                rem = g_end - cur
+                cand_pool = [p for p in pool if p != cur_prev] if len(pool) >= 2 else list(pool)
+                if next_path and rem <= 6.0 and len(cand_pool) >= 2:
+                    no_next = [p for p in cand_pool if p != next_path]
+                    if no_next:
+                        cand_pool = no_next
+                chosen = cand_pool[(iters - 1) % len(cand_pool)]
+                f_dur = max(0.2, _get_dur(chosen))
+                seg_dur = min(rem, f_dur, 5.0 if rem > 6.5 else rem)
+                if rem > 5.0 and (rem - 5.0) < 1.2 and rem <= f_dur:
+                    seg_dur = rem
+                seg_dur = min(rem, max(0.05, seg_dur)) if rem >= 0.05 else rem
+                tiled.append({
+                    "path": chosen,
+                    "start": cur,
+                    "end": cur + seg_dur,
+                    "src_start": 0.0
+                })
+                cur += seg_dur
+                cur_prev = chosen
+            return tiled
+
+        filled = []
+        cursor = 0.0
+        for item in cleaned:
+            gap = item["start"] - cursor
+            if gap > 0.002:
+                prev_it = filled[-1] if filled else None
+                if gap <= 1.0 and prev_it is not None and (item["start"] - prev_it["start"]) <= _get_dur(prev_it["path"]) + 1e-6:
+                    prev_it["end"] = item["start"]
+                    f_dur_p = _get_dur(prev_it["path"])
+                    prev_it["src_start"] = max(0.0, min(prev_it["src_start"], max(0.0, f_dur_p - (prev_it["end"] - prev_it["start"]))))
+                elif gap <= 1.0 and (item["end"] - cursor) <= _get_dur(item["path"]) + 1e-6:
+                    item["src_start"] = max(0.0, item["src_start"] - gap)
+                    item["start"] = cursor
+                else:
+                    filled.extend(_tile_gap(cursor, item["start"], prev_it["path"] if prev_it else None, item["path"]))
+            filled.append(item)
+            cursor = item["end"]
+
+        if total_audio_dur - cursor > 0.002:
+            gap = total_audio_dur - cursor
+            prev_it = filled[-1] if filled else None
+            if gap <= 1.0 and prev_it is not None and (total_audio_dur - prev_it["start"]) <= _get_dur(prev_it["path"]) + 1e-6:
+                prev_it["end"] = total_audio_dur
+                f_dur_p = _get_dur(prev_it["path"])
+                prev_it["src_start"] = max(0.0, min(prev_it["src_start"], max(0.0, f_dur_p - (prev_it["end"] - prev_it["start"]))))
+            else:
+                filled.extend(_tile_gap(cursor, total_audio_dur, prev_it["path"] if prev_it else None, None))
+
+        if filled:
+            filled[0]["start"] = 0.0
+            for k in range(len(filled) - 1):
+                filled[k]["end"] = filled[k + 1]["start"]
+            filled[-1]["end"] = total_audio_dur
+            filled = [it for it in filled if it["end"] - it["start"] > 0.0005]
+        return filled
 
     def detect_gpu_encoders(self):
         """Kiểm tra thực tế bộ mã hóa GPU nào hoạt động trên máy hiện tại (NVENC / QSV / AMF)."""
@@ -470,8 +725,11 @@ class VideoProcessor:
         filter_file_path = os.path.join(temp_dir, f"ffmpeg_filters_{run_uid}.txt")
         ass_file_path = None
 
-        audio_extensions = ('.mp3', '.wav', '.m4a', '.flac', '.aac', '.ogg', '.wma')
-        is_audio_output = output_path.lower().endswith(audio_extensions) or export_settings.get("is_audio_only", False)
+        audio_extensions = _AUDIO_EXTENSIONS
+        broll_segments = export_settings.get("broll_segments", [])
+        is_audio_output = output_path.lower().endswith(audio_extensions) or (
+            bool(export_settings.get("is_audio_only", False)) and not broll_segments
+        )
 
         # 1. Tạo chuỗi filter complex
         filter_lines = []
@@ -482,23 +740,66 @@ class VideoProcessor:
         has_thumb = bool(thumbnail_path and os.path.exists(thumbnail_path) and not is_audio_output)
         thumb_dur = float(export_settings.get("thumbnail_duration", 0.08))
 
+        main_probe = self._probe_video_stream_info(video_path)
+        has_input_video = bool(main_probe.get("has_video", False))
+        broll_probe_cache = {}
+
         # Always parse dimensions
         meta = export_settings.get("metadata", {})
         width = meta.get("width")
         height = meta.get("height")
         fps = meta.get("fps", 30.0)
-        if not width or not height:
-            try:
-                import av
-                with av.open(video_path) as c:
-                    vs = next((s for s in c.streams if s.type == 'video'), None)
-                    if vs:
-                        width = vs.width
-                        height = vs.height
-                        fps = float(vs.average_rate) if vs.average_rate else 30.0
-            except Exception:
+
+        if not has_input_video and not is_audio_output:
+            if (
+                meta.get("resolution_source") == "broll"
+                and int(width or 0) > 0
+                and int(height or 0) > 0
+            ):
+                width = int(width)
+                height = int(height)
+                fps = float(fps or 30.0)
+            else:
+                seen_bp = set()
+                probed_list = []
+                for b in broll_segments:
+                    bp = b.get("path")
+                    if bp and bp not in seen_bp and os.path.isfile(bp):
+                        seen_bp.add(bp)
+                        bp_info = broll_probe_cache.setdefault(bp, self._probe_video_stream_info(bp))
+                        if bp_info.get("has_video") and bp_info.get("width", 0) > 0 and bp_info.get("height", 0) > 0:
+                            probed_list.append(bp_info)
+                if probed_list:
+                    n_port = sum(1 for x in probed_list if x["height"] > x["width"])
+                    n_land = sum(1 for x in probed_list if x["width"] > x["height"])
+                    if n_port > n_land:
+                        pool = [x for x in probed_list if x["height"] > x["width"]]
+                    elif n_land > n_port:
+                        pool = [x for x in probed_list if x["width"] > x["height"]]
+                    else:
+                        pool = probed_list
+                    counts = {}
+                    for x in pool:
+                        wh = (int(x["width"]), int(x["height"]))
+                        counts[wh] = counts.get(wh, 0) + 1
+                    best_w, best_h = max(counts.keys(), key=lambda wh: (counts[wh], wh[0] * wh[1]))
+                    fps_vals = sorted([float(x.get("fps") or 30.0) for x in pool if float(x.get("fps") or 0) > 0])
+                    width, height = best_w, best_h
+                    fps = fps_vals[len(fps_vals) // 2] if fps_vals else 30.0
+                else:
+                    width, height, fps = 1920, 1080, 30.0
+        elif not width or not height:
+            if main_probe.get("has_video") and main_probe.get("width", 0) > 0:
+                width = main_probe["width"]
+                height = main_probe["height"]
+                fps = main_probe.get("fps") or 30.0
+            else:
                 width = 1080
                 height = 1920
+
+        width = max(2, (int(width) // 2) * 2)
+        height = max(2, (int(height) // 2) * 2)
+        fps = float(fps) if fps and float(fps) > 0 else 30.0
 
         if has_thumb:
             filter_lines.append(f"[1:v]scale={width}:{height},setsar=1,fps={fps}[vthumb];")
@@ -514,8 +815,9 @@ class VideoProcessor:
         af_chain = ",".join(audio_filters)
 
         # Xử lý các đoạn B-Roll nếu có
-        broll_segments = export_settings.get("broll_segments", [])
         active_brolls = []
+        force_full_broll = any(bool(b.get("full_cover")) for b in broll_segments)
+        min_ov_thresh = 0.002 if (not has_input_video or force_full_broll) else 0.1
         if broll_segments and not is_audio_output:
             for b in broll_segments:
                 b_path = b.get("path")
@@ -539,7 +841,7 @@ class VideoProcessor:
                         s, e = float(seg["start"]), float(seg["end"])
                         ov_s = max(orig_s, s)
                         ov_e = min(orig_e, e)
-                        if ov_e - ov_s > 0.1:
+                        if ov_e - ov_s > min_ov_thresh:
                             fin_s = self._map_time_to_final(ov_s, keep_segments)
                             fin_e = self._map_time_to_final(ov_e, keep_segments)
                             active_brolls.append({
@@ -549,9 +851,12 @@ class VideoProcessor:
                                 "src_start": base_b_start + max(0.0, ov_s - orig_s)
                             })
 
-        if active_brolls:
-            # Khi có B-Roll cần overlay, luôn dùng nhánh multi-input chuẩn để không bị bỏ qua B-Roll
+        if active_brolls or not has_input_video:
+            # Khi có B-Roll hoặc A-Roll là audio, luôn dùng nhánh multi-input chuẩn
             is_burn_only = False
+
+        total_audio_dur = sum([max(0.0, float(seg["end"]) - float(seg["start"])) for seg in keep_segments])
+        broll_input_specs = []
 
         if is_burn_only and not is_audio_output:
             sub_settings = export_settings.get("subtitle_settings", {})
@@ -620,6 +925,168 @@ class VideoProcessor:
                 filter_lines.append(f"[raw_outa]{af_chain}[outa]")
             else:
                 filter_lines.append(f"{concat_inputs}concat=n={n_segs}:v=0:a=1[outa]")
+        elif not has_input_video:
+            # A-Roll chỉ có Audio đang xuất ra Video kèm B-Roll (hỗ trợ phủ Full 100% không khoảng đen)
+            for i, seg in enumerate(keep_segments):
+                start = seg["start"]
+                end = seg["end"]
+                dur = end - start
+                if dur > 0.06:
+                    fade_in = "afade=t=in:st=0:d=0.018"
+                    fade_out = f"afade=t=out:st={dur-0.018:.3f}:d=0.018"
+                    filter_lines.append(f"[0:a]atrim=start={start:.3f}:end={end:.3f},asetpts=PTS-STARTPTS,{fade_in},{fade_out}[a{i}];")
+                else:
+                    filter_lines.append(f"[0:a]atrim=start={start:.3f}:end={end:.3f},asetpts=PTS-STARTPTS[a{i}];")
+
+            if has_thumb:
+                a_concat_inputs = "[athumb]" + "".join([f"[a{i}]" for i in range(n_segs)])
+                n_a_concat = n_segs + 1
+            else:
+                a_concat_inputs = "".join([f"[a{i}]" for i in range(n_segs)])
+                n_a_concat = n_segs
+
+            if af_chain:
+                filter_lines.append(f"{a_concat_inputs}concat=n={n_a_concat}:v=0:a=1[raw_outa];")
+                filter_lines.append(f"[raw_outa]{af_chain}[outa];")
+            else:
+                filter_lines.append(f"{a_concat_inputs}concat=n={n_a_concat}:v=0:a=1[outa];")
+
+            active_brolls = self._normalize_audio_brolls(
+                active_brolls,
+                broll_segments,
+                total_audio_dur,
+                broll_probe_cache,
+                force_full=force_full_broll
+            )
+
+            fps_str = f"{fps:.3f}".rstrip("0").rstrip(".") or "30"
+            is_seamless_full = (
+                bool(active_brolls)
+                and total_audio_dur > 0.01
+                and active_brolls[0]["start"] <= 0.005
+                and active_brolls[-1]["end"] >= total_audio_dur - 0.005
+                and all((active_brolls[k + 1]["start"] - active_brolls[k]["end"]) <= 0.005 for k in range(len(active_brolls) - 1))
+            )
+
+            broll_base_in = 1 + (1 if has_thumb else 0)
+            if is_seamless_full:
+                frame_items = []
+                cur_frame = 0
+                total_target_frames = max(1, int(math.ceil(total_audio_dur * fps)))
+                n_b = len(active_brolls)
+                for idx, b_item in enumerate(active_brolls):
+                    f_start = cur_frame
+                    if idx == n_b - 1:
+                        f_end = max(f_start + 1, total_target_frames)
+                    else:
+                        f_end = int(round(b_item["end"] * fps))
+                    if f_end <= f_start:
+                        continue
+                    frame_items.append({
+                        "path": b_item["path"],
+                        "src_start": float(b_item.get("src_start", 0.0) or 0.0),
+                        "n_frames": f_end - f_start
+                    })
+                    cur_frame = f_end
+
+                if not frame_items and active_brolls:
+                    frame_items.append({
+                        "path": active_brolls[0]["path"],
+                        "src_start": float(active_brolls[0].get("src_start", 0.0) or 0.0),
+                        "n_frames": total_target_frames
+                    })
+
+                v_concat_labels = []
+                for idx, f_item in enumerate(frame_items):
+                    b_in = broll_base_in + idx
+                    n_frames = f_item["n_frames"]
+                    seg_dur = n_frames / fps
+                    src_start = f_item["src_start"]
+                    bp_info = broll_probe_cache.setdefault(f_item["path"], self._probe_video_stream_info(f_item["path"]))
+                    file_dur = float(bp_info.get("duration") or 0.0)
+
+                    if file_dur > 0 and (src_start + seg_dur) <= (file_dur - 0.05):
+                        broll_input_specs.append(["-ss", f"{src_start:.3f}", "-t", f"{seg_dur + 0.5:.3f}", "-i", f_item["path"]])
+                        start_trim_filter = ""
+                    else:
+                        s_in = max(0.0, min(src_start, max(0.0, file_dur - 0.05))) if file_dur > 0 else max(0.0, src_start)
+                        broll_input_specs.append(["-stream_loop", "-1", "-i", f_item["path"]])
+                        start_trim_filter = f",trim=start={s_in:.3f},setpts=PTS-STARTPTS" if s_in > 0.01 else ""
+
+                    filter_lines.append(
+                        f"[{b_in}:v]scale={width}:{height}:force_original_aspect_ratio=increase,"
+                        f"crop={width}:{height},setsar=1,fps={fps_str},format=yuv420p"
+                        f"{start_trim_filter},tpad=stop_mode=clone:stop_duration=1.0,"
+                        f"trim=end_frame={n_frames},setpts=PTS-STARTPTS[bv{idx}];"
+                    )
+                    v_concat_labels.append(f"[bv{idx}]")
+
+                k_concat = len(v_concat_labels)
+                filter_lines.append(
+                    f"{''.join(v_concat_labels)}concat=n={k_concat}:v=1:a=0,"
+                    f"tpad=stop_mode=clone:stop_duration=0.5,trim=duration={total_audio_dur:.4f},setpts=PTS-STARTPTS[raw_concatv];"
+                )
+                if has_thumb:
+                    filter_lines.append("[vthumb]format=yuv420p,setsar=1,setpts=PTS-STARTPTS[vthumb_fmt];")
+                    filter_lines.append("[vthumb_fmt][raw_concatv]concat=n=2:v=1:a=0,setpts=PTS-STARTPTS[concatv];")
+                else:
+                    filter_lines.append("[raw_concatv]copy[concatv];")
+            else:
+                filter_lines.append(f"color=c=black:s={width}x{height}:r={fps_str}:d={max(0.1, total_audio_dur):.4f},format=yuv420p[base_blackv];")
+                if has_thumb:
+                    filter_lines.append("[vthumb]format=yuv420p,setsar=1[vthumb_fmt];")
+                    filter_lines.append("[vthumb_fmt][base_blackv]concat=n=2:v=1:a=0[curv0];")
+                    cur_v = "[curv0]"
+                else:
+                    cur_v = "[base_blackv]"
+
+                thumb_off = thumb_dur if has_thumb else 0.0
+                for idx, b_item in enumerate(active_brolls):
+                    b_in = broll_base_in + idx
+                    b_dur = b_item["end"] - b_item["start"]
+                    b_start = b_item["start"] + thumb_off
+                    b_end = b_item["end"] + thumb_off
+                    b_src_start = float(b_item.get("src_start", 0.0) or 0.0)
+                    broll_input_specs.append(["-i", b_item["path"]])
+                    filter_lines.append(
+                        f"[{b_in}:v]scale={width}:{height}:force_original_aspect_ratio=increase,"
+                        f"crop={width}:{height},setsar=1,fps={fps_str},format=yuv420p,"
+                        f"trim=start={b_src_start:.3f}:duration={b_dur:.3f},"
+                        f"setpts=PTS-STARTPTS+{b_start:.3f}/TB[bv{idx}];"
+                    )
+                    next_v = f"[bov{idx}]"
+                    filter_lines.append(
+                        f"{cur_v}[bv{idx}]overlay=x=0:y=0:enable='between(t,{b_start:.3f},{b_end:.3f})':eof_action=pass{next_v};"
+                    )
+                    cur_v = next_v
+                filter_lines.append(f"{cur_v}copy[concatv];")
+
+            sub_settings = export_settings.get("subtitle_settings", {})
+            words = export_settings.get("words", [])
+            burn_subtitles = sub_settings.get("burn_subtitles", False) and len(words) > 0
+            if burn_subtitles:
+                try:
+                    from subtitle_processor import create_ass_subtitle_file
+                    ass_file_path = os.path.join(temp_dir, f"autocut_subtitles_{run_uid}.ass")
+                    create_ass_subtitle_file(words, keep_segments, sub_settings, ass_file_path, video_width=width, video_height=height)
+                    ass_path_clean = ass_file_path.replace("\\", "/").replace(":", "\\:")
+                    font_dirs = []
+                    user_font_dir = os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\Windows\Fonts").replace("\\", "/").replace(":", "\\:")
+                    if os.path.isdir(os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\Windows\Fonts")):
+                        font_dirs.append(user_font_dir)
+                    font_file_path = sub_settings.get("font_file_path")
+                    if font_file_path and os.path.isfile(font_file_path):
+                        f_dir = os.path.dirname(font_file_path).replace("\\", "/").replace(":", "\\:")
+                        if f_dir not in font_dirs:
+                            font_dirs.append(f_dir)
+                    font_dir_arg = f":fontsdir='{';'.join(font_dirs)}'" if font_dirs else ""
+                    filter_lines.append(f"[concatv]subtitles='{ass_path_clean}'{font_dir_arg}[outv]")
+                except Exception as sub_err:
+                    print(f"[Warning] Failed to generate subtitles: {sub_err}", file=sys.stderr)
+                    ass_file_path = None
+                    filter_lines.append("[concatv]copy[outv]")
+            else:
+                filter_lines.append("[concatv]copy[outv]")
         else:
             for i, seg in enumerate(keep_segments):
                 start = seg["start"]
@@ -713,6 +1180,8 @@ class VideoProcessor:
             f.write("\n".join(filter_lines))
 
         # 2. Định dạng xuất
+        v_encoder = "audio"
+        gpu = "cpu"
         if is_audio_output:
             ext = os.path.splitext(output_path)[1].lower()
             if ext == ".mp3":
@@ -754,43 +1223,44 @@ class VideoProcessor:
 
             # Tự động lấy bitrate từ video gốc để bảo toàn bitrate cao nhất cho video xuất ra
             orig_bitrate = None
-            try:
-                import av
-                with av.open(video_path) as _c:
-                    _vs = next((s for s in _c.streams if s.type == 'video'), None)
-                    if _vs and _vs.bit_rate and _vs.bit_rate > 0:
-                        orig_bitrate = int(_vs.bit_rate)
-                    elif _c.bit_rate and _c.bit_rate > 0:
-                        orig_bitrate = int(_c.bit_rate * 0.95)
-            except Exception:
-                pass
-
-            if not orig_bitrate and self.ffprobe_path:
+            if has_input_video:
                 try:
-                    probe_cmd = [
-                        self.ffprobe_path, "-v", "error",
-                        "-select_streams", "v:0",
-                        "-show_entries", "stream=bit_rate",
-                        "-of", "default=noprint_wrappers=1:nokey=1",
-                        video_path
-                    ]
-                    res = subprocess.run(probe_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
-                    val = res.stdout.strip()
-                    if val.isdigit() and int(val) > 0:
-                        orig_bitrate = int(val)
-                    else:
-                        probe_cmd2 = [
+                    import av
+                    with av.open(video_path) as _c:
+                        _vs = next((s for s in _c.streams if s.type == 'video'), None)
+                        if _vs and _vs.bit_rate and _vs.bit_rate > 0:
+                            orig_bitrate = int(_vs.bit_rate)
+                        elif _c.bit_rate and _c.bit_rate > 0:
+                            orig_bitrate = int(_c.bit_rate * 0.95)
+                except Exception:
+                    pass
+
+                if not orig_bitrate and self.ffprobe_path:
+                    try:
+                        probe_cmd = [
                             self.ffprobe_path, "-v", "error",
-                            "-show_entries", "format=bit_rate",
+                            "-select_streams", "v:0",
+                            "-show_entries", "stream=bit_rate",
                             "-of", "default=noprint_wrappers=1:nokey=1",
                             video_path
                         ]
-                        res2 = subprocess.run(probe_cmd2, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
-                        val2 = res2.stdout.strip()
-                        if val2.isdigit() and int(val2) > 0:
-                            orig_bitrate = int(int(val2) * 0.95)
-                except Exception:
-                    pass
+                        res = subprocess.run(probe_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
+                        val = res.stdout.strip()
+                        if val.isdigit() and int(val) > 0:
+                            orig_bitrate = int(val)
+                        else:
+                            probe_cmd2 = [
+                                self.ffprobe_path, "-v", "error",
+                                "-show_entries", "format=bit_rate",
+                                "-of", "default=noprint_wrappers=1:nokey=1",
+                                video_path
+                            ]
+                            res2 = subprocess.run(probe_cmd2, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
+                            val2 = res2.stdout.strip()
+                            if val2.isdigit() and int(val2) > 0:
+                                orig_bitrate = int(int(val2) * 0.95)
+                    except Exception:
+                        pass
 
             # Áp dụng GPU tối ưu cho phần cứng máy hiện tại
             used_hw = False
@@ -867,8 +1337,14 @@ class VideoProcessor:
             input_args = ["-i", video_path]
             if has_thumb:
                 input_args += ["-loop", "1", "-t", f"{thumb_dur:.3f}", "-i", thumbnail_path]
-            for b_item in active_brolls:
-                input_args += ["-i", b_item["path"]]
+            if not has_input_video:
+                for spec in broll_input_specs:
+                    input_args += spec
+            else:
+                for b_item in active_brolls:
+                    input_args += ["-i", b_item["path"]]
+
+            extra_out_args = ["-pix_fmt", "yuv420p", "-movflags", "+faststart"] if not has_input_video else []
 
             # Cấu hình lệnh FFmpeg ban đầu
             cmd = [
@@ -882,6 +1358,7 @@ class VideoProcessor:
                 *encoder_args,
                 "-c:a", a_encoder,
                 "-b:a", "192k",
+                *extra_out_args,
                 output_path
             ]
 
@@ -925,6 +1402,7 @@ class VideoProcessor:
                     *encoder_args_cpu,
                     "-c:a", a_encoder,
                     "-b:a", "192k",
+                    *extra_out_args,
                     output_path
                 ]
                 

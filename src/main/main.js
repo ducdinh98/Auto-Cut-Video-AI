@@ -1486,7 +1486,9 @@ ipcMain.handle('analyze-broll', async (event, { words, brolls, brollSettings, ll
                 resolve({
                   placements: res.broll_placements || [],
                   updatedBrolls: res.updated_brolls || [],
-                  apiError: res.api_error || false
+                  apiError: res.api_error || false,
+                  projectCanvas: res.project_canvas || null,
+                  productContext: res.product_context || null
                 });
                 return;
               }

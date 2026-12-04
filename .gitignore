@@ -5,7 +5,10 @@ release/
 
 # Bundled Heavy Runtimes & Binaries
 python_runtime/
-models/
+models/*
+!models/clip_onnx/
+models/clip_onnx/*
+!models/clip_onnx/concept_bank_v2.npz
 bin/
 *.bin
 *.exe

@@ -30,6 +30,76 @@ def send_ipc(msg_type, **kwargs):
 def progress_callback_wrapper(message, progress=0):
     send_ipc("progress", percent=progress, progress=progress, message=message)
 
+
+_AUDIO_EXTENSIONS = (".mp3", ".wav", ".m4a", ".flac", ".aac", ".ogg", ".wma", ".opus", ".aiff")
+
+
+def _find_real_video_stream(container, file_path=""):
+    """Tìm video stream thực (bỏ qua file audio và ảnh bìa attached_pic nhúng trong MP3/M4A/FLAC)."""
+    if file_path and str(file_path).lower().endswith(_AUDIO_EXTENSIONS):
+        return None
+    for s in container.streams:
+        if getattr(s, "type", None) != "video":
+            continue
+        disp = getattr(s, "disposition", None)
+        if disp is not None:
+            disp_val = getattr(disp, "value", disp if isinstance(disp, int) else 0)
+            if ("attached_pic" in str(disp).lower()) or (isinstance(disp_val, int) and bool(disp_val & 0x0400)):
+                continue
+        cname = str(getattr(getattr(s, "codec_context", None), "name", "") or "").lower()
+        if cname in ("mjpeg", "png", "bmp", "webp", "gif") and (getattr(s, "frames", 0) or 0) <= 1:
+            continue
+        return s
+    return None
+
+
+def _get_video_display_dims(file_path, video_stream):
+    """Lấy kích thước hiển thị thực (đã xoay theo displaymatrix/rotate tag) của video."""
+    if not video_stream:
+        return 0, 0
+    w = int(getattr(video_stream, "width", 0) or 0)
+    h = int(getattr(video_stream, "height", 0) or 0)
+    rot = 0
+    try:
+        import subprocess
+        import shutil
+        ffprobe_exe = shutil.which("ffprobe") or r"C:\Program Files\Auto Cut Video AI\resources\bin\ffprobe.exe"
+        if os.path.isfile(ffprobe_exe):
+            res = subprocess.run(
+                [ffprobe_exe, "-v", "quiet", "-select_streams", "v:0", "-print_format", "json", "-show_streams", file_path],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+            )
+            if res.returncode == 0 and res.stdout:
+                st = (json.loads(res.stdout).get("streams") or [{}])[0]
+                if st.get("width") and st.get("height"):
+                    w = int(st["width"])
+                    h = int(st["height"])
+                tags = st.get("tags") or {}
+                if "rotate" in tags:
+                    rot = int(float(tags["rotate"]))
+                if rot == 0:
+                    for sd in st.get("side_data_list") or []:
+                        if "rotation" in sd:
+                            rot = int(float(sd["rotation"]))
+                            break
+    except Exception:
+        pass
+    if rot == 0:
+        try:
+            meta = getattr(video_stream, "metadata", None) or {}
+            if "rotate" in meta:
+                rot = int(float(meta["rotate"]))
+        except Exception:
+            pass
+    if abs(rot) % 180 == 90 and w > 0 and h > 0:
+        w, h = h, w
+    if w > 0:
+        w = max(2, (w // 2) * 2)
+    if h > 0:
+        h = max(2, (h // 2) * 2)
+    return w, h
+
 def main():
     parser = argparse.ArgumentParser(description="Auto Cut Video Backend CLI Sidecar")
     parser.add_argument("--action", required=True, choices=["analyze", "process", "detect_gpu", "probe", "analyze_broll", "probe_broll", "export_capcut", "export_filmora", "export_premiere_xml", "generate_proxy", "generate_filmstrip", "detect_ai_hardware"], help="Hành động cần thực hiện")
@@ -124,22 +194,31 @@ def main():
                 settings=broll_settings,
                 progress_callback=progress_callback_wrapper
             )
-            send_ipc("result", broll_placements=placements, updated_brolls=broll_clips, api_error=bp.api_error_occurred, api_keys_status=bp.key_statuses)
+            send_ipc(
+                "result",
+                broll_placements=placements,
+                updated_brolls=broll_clips,
+                project_canvas=getattr(bp, "last_project_canvas", None),
+                product_context=getattr(bp, "last_product_context", None),
+                api_error=bp.api_error_occurred,
+                api_keys_status=bp.key_statuses
+            )
             return
 
         # Action: Probe metadata
         if args.action == "probe":
             import av
             container = av.open(args.input)
-            video_stream = next((s for s in container.streams if s.type == 'video'), None)
+            video_stream = _find_real_video_stream(container, args.input)
             audio_stream = next((s for s in container.streams if s.type == 'audio'), None)
             
             is_audio_only = (video_stream is None) and (audio_stream is not None)
+            disp_w, disp_h = _get_video_display_dims(args.input, video_stream)
             
             metadata = {
                 "duration": container.duration / 1000000.0 if container.duration else 0.0,
-                "width": video_stream.width if video_stream else 0,
-                "height": video_stream.height if video_stream else 0,
+                "width": disp_w,
+                "height": disp_h,
                 "fps": float(video_stream.average_rate) if video_stream and video_stream.average_rate else 30.0,
                 "codec": video_stream.codec_context.name if video_stream else (audio_stream.codec_context.name if audio_stream else "unknown"),
                 "has_audio": audio_stream is not None,
@@ -157,7 +236,7 @@ def main():
                 try:
                     import av
                     container = av.open(video_path)
-                    video_stream = next((s for s in container.streams if s.type == 'video'), None)
+                    video_stream = _find_real_video_stream(container, video_path)
                     metadata = {
                         "duration": container.duration / 1000000.0 if container.duration else 0.0,
                         "width": video_stream.width if video_stream else 1920,
@@ -212,7 +291,7 @@ def main():
                 try:
                     import av
                     container = av.open(video_path)
-                    video_stream = next((s for s in container.streams if s.type == 'video'), None)
+                    video_stream = _find_real_video_stream(container, video_path)
                     metadata = {
                         "duration": container.duration / 1000000.0 if container.duration else 0.0,
                         "width": video_stream.width if video_stream else 1920,
@@ -267,7 +346,7 @@ def main():
                 try:
                     import av
                     with av.open(video_path) as container:
-                        video_stream = next((s for s in container.streams if s.type == 'video'), None)
+                        video_stream = _find_real_video_stream(container, video_path)
                         metadata = {
                             "duration": container.duration / 1000000.0 if container.duration else 0.0,
                             "width": video_stream.width if video_stream else 1920,

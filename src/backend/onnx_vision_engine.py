@@ -27,7 +27,7 @@ _ENGINE_INSTANCE = None
 
 
 def _find_clip_onnx_dir():
-    """Tìm thư mục chứa vision_model_quantized.onnx và concept_bank_v1.npz (cache hoặc bundled)."""
+    """Tìm thư mục chứa vision_model_quantized.onnx và concept_bank_v2.npz (hoặc v1) (cache hoặc bundled)."""
     candidates = [
         get_autocut_cache_dir("models/clip_onnx"),
     ]
@@ -38,23 +38,25 @@ def _find_clip_onnx_dir():
     candidates.append(os.path.abspath(os.path.join(backend_dir, "..", "..", "models", "clip_onnx")))
     candidates.append(os.path.abspath(os.path.join(os.path.dirname(sys.executable), "..", "models", "clip_onnx")))
 
-    for c in candidates:
-        vis_p = os.path.join(c, "vision_model_quantized.onnx")
-        bank_p = os.path.join(c, "concept_bank_v1.npz")
-        if os.path.isfile(vis_p) and os.path.isfile(bank_p):
-            return c
+    for bank_name in ("concept_bank_v2.npz", "concept_bank_v1.npz"):
+        for c in candidates:
+            vis_p = os.path.join(c, "vision_model_quantized.onnx")
+            bank_p = os.path.join(c, bank_name)
+            if os.path.isfile(vis_p) and os.path.isfile(bank_p):
+                return c
     return candidates[0]
 
 
 def _ensure_clip_assets():
-    """Trả về đường dẫn clip_onnx dir, tự tải từ HuggingFace vào D:\\cache\\autocut\\models\\clip_onnx nếu máy mới chưa có."""
+    """Trả về đường dẫn clip_onnx dir, tự tải từ HuggingFace vào cache nếu máy mới chưa có."""
     clip_dir = _find_clip_onnx_dir()
     vis_p = os.path.join(clip_dir, "vision_model_quantized.onnx")
-    bank_p = os.path.join(clip_dir, "concept_bank_v1.npz")
-    if os.path.isfile(vis_p) and os.path.isfile(bank_p):
+    bank_v2 = os.path.join(clip_dir, "concept_bank_v2.npz")
+    bank_v1 = os.path.join(clip_dir, "concept_bank_v1.npz")
+    if os.path.isfile(vis_p) and (os.path.isfile(bank_v2) or os.path.isfile(bank_v1)):
         return clip_dir
 
-    # Máy mới chưa có sẵn trong cache/bundled -> tải vào D:\cache\autocut\models\clip_onnx
+    # Máy mới chưa có sẵn trong cache/bundled -> tải vào cache/models/clip_onnx
     cache_dir = get_autocut_cache_dir("models/clip_onnx")
     os.makedirs(cache_dir, exist_ok=True)
     hf_cache = get_autocut_cache_dir("hf_hub")
@@ -64,8 +66,9 @@ def _ensure_clip_assets():
         if not os.path.isfile(os.path.join(cache_dir, "vision_model_quantized.onnx")):
             dl_v = hf_hub_download(repo_id=repo_id, filename="onnx/vision_model_quantized.onnx", cache_dir=hf_cache)
             shutil.copy2(dl_v, os.path.join(cache_dir, "vision_model_quantized.onnx"))
-        if os.path.isfile(bank_p) and not os.path.isfile(os.path.join(cache_dir, "concept_bank_v1.npz")):
-            shutil.copy2(bank_p, os.path.join(cache_dir, "concept_bank_v1.npz"))
+        for bname, bpath in (("concept_bank_v2.npz", bank_v2), ("concept_bank_v1.npz", bank_v1)):
+            if os.path.isfile(bpath) and not os.path.isfile(os.path.join(cache_dir, bname)):
+                shutil.copy2(bpath, os.path.join(cache_dir, bname))
     except Exception as ex:
         print(f"[Warning] Cannot auto-download CLIP ONNX assets: {ex}", file=sys.stderr)
     return cache_dir
@@ -108,6 +111,7 @@ class OnnxClipEngine:
         self.output_idx = 0
         self.text_embeds = None
         self.concepts = []
+        self.bank_version = "v1"
         self._load_error = None
         self._load()
 
@@ -116,9 +120,16 @@ class OnnxClipEngine:
             import onnxruntime as ort
             clip_dir = _ensure_clip_assets()
             vis_path = os.path.join(clip_dir, "vision_model_quantized.onnx")
-            bank_path = os.path.join(clip_dir, "concept_bank_v1.npz")
+            bank_v2 = os.path.join(clip_dir, "concept_bank_v2.npz")
+            bank_v1 = os.path.join(clip_dir, "concept_bank_v1.npz")
+            if os.path.isfile(bank_v2):
+                bank_path = bank_v2
+                self.bank_version = "v2"
+            else:
+                bank_path = bank_v1
+                self.bank_version = "v1"
             if not (os.path.isfile(vis_path) and os.path.isfile(bank_path)):
-                self._load_error = "Missing vision_model_quantized.onnx or concept_bank_v1.npz"
+                self._load_error = "Missing vision_model_quantized.onnx or concept_bank"
                 return
 
             data = np.load(bank_path, allow_pickle=False)
@@ -160,9 +171,10 @@ class OnnxClipEngine:
     def is_ready(self) -> bool:
         return self.session is not None and self.text_embeds is not None and len(self.concepts) > 0
 
-    def analyze_frames(self, pil_images, timestamps=None, sharp_scores=None):
+    def analyze_frames(self, pil_images, timestamps=None, sharp_scores=None, product_context=None):
         """
-        Chấm điểm ngữ nghĩa lô ảnh trích xuất từ B-Roll (tối đa 4 khung hình).
+        Chấm điểm ngữ nghĩa lô ảnh trích xuất từ B-Roll (tối đa 4 khung hình),
+        hỗ trợ hiệu chỉnh mềm theo ngữ cảnh sản phẩm công nghệ (smartwatch, audio, laptop, camera...).
         Trả về dict tương thích 100% với Vision LLM output của BRollProcessor.
         """
         if not self.is_ready() or not pil_images:
@@ -190,46 +202,95 @@ class OnnxClipEngine:
         if mean_norm > 1e-8:
             mean_embed = mean_embed / mean_norm
 
-        sims = np.dot(self.text_embeds, mean_embed)  # shape: [num_concepts]
-        order = np.argsort(-sims)
-        top1 = self.concepts[int(order[0])]
+        raw_sims = np.dot(self.text_embeds, mean_embed)  # shape: [num_concepts]
+        cal_sims = raw_sims.copy()
+
+        active_cat = ""
+        ctx_conf = 0.0
+        if isinstance(product_context, dict):
+            active_cat = str(product_context.get("category") or "").strip().lower()
+            ctx_conf = float(product_context.get("confidence") or 0.0)
+
+        if active_cat not in ("", "general", "auto") and ctx_conf >= 0.35:
+            for idx_c, c in enumerate(self.concepts):
+                c_cat = str(c.get("category") or "").strip().lower()
+                c_topic = str(c.get("topic") or "").strip().lower()
+                if c_cat == active_cat:
+                    cal_sims[idx_c] += 0.038
+                elif c_cat == "shared_tech":
+                    cal_sims[idx_c] += 0.015
+                elif c_cat == "lifestyle":
+                    if c_topic == "the_thao" and active_cat == "smartwatch":
+                        cal_sims[idx_c] += 0.012
+                elif c_cat:
+                    if c_topic in ("man_hinh_phone", "ung_dung_app"):
+                        cal_sims[idx_c] -= 0.015
+                    else:
+                        cal_sims[idx_c] -= 0.042
+
+        order = np.argsort(-cal_sims)
+        best_idx = int(order[0])
+        top1 = self.concepts[best_idx]
         top2 = self.concepts[int(order[1])] if len(order) > 1 else top1
+
+        _PHONE_TOPIC_ALIASES = {
+            "camera_phone": "camera",
+            "mat_lung_phone": "mat_lung",
+            "man_hinh_phone": "man_hinh",
+            "khung_vien_phone": "khung_vien",
+            "tren_tay_phone": "tren_tay",
+            "choi_game_phone": "choi_game",
+            "phu_kien_phone": "phu_kien",
+            "sac_pin_phone": "sac_pin",
+        }
+
+        def _norm_topic(t):
+            return _PHONE_TOPIC_ALIASES.get(t, t)
+
+        primary_topic = _norm_topic(top1.get("topic", "chi_tiet"))
 
         # Chọn best_in_sec dựa vào độ nét của từng frame
         best_in = 0.8
         if timestamps and len(timestamps) >= 1:
             if sharp_scores and len(sharp_scores) == len(timestamps):
                 max_s = max(sharp_scores) if max(sharp_scores) > 0 else 1.0
-                # Ưu tiên frame sớm >= 0.4s nhưng vẫn đạt >= 75% độ nét cực đại để giữ được thời lượng clip dài
                 chosen = None
                 for ts, sc in zip(timestamps, sharp_scores):
                     if float(ts) >= 0.4 and sc >= max_s * 0.75:
                         chosen = float(ts)
                         break
                 if chosen is None:
-                    best_idx = int(np.argmax(sharp_scores))
-                    chosen = float(timestamps[best_idx])
+                    best_f_idx = int(np.argmax(sharp_scores))
+                    chosen = float(timestamps[best_f_idx])
                 best_in = round(max(0.0, chosen), 2)
             else:
                 best_in = round(float(timestamps[0]), 2)
 
-        tags = list(top1.get("tags", []))
-        for t in top2.get("tags", []):
-            if t not in tags and len(tags) < 7:
+        tags = []
+        for t in list(top1.get("tags", [])) + list(top2.get("tags", [])):
+            if t and t not in tags:
                 tags.append(t)
+            if len(tags) >= 8:
+                break
 
         sec_topics = []
-        if top2.get("topic") and top2.get("topic") != top1.get("topic"):
-            sec_topics.append(top2["topic"])
+        for cand_idx in order[1:5]:
+            ct = _norm_topic(self.concepts[int(cand_idx)].get("topic", ""))
+            if ct and ct != primary_topic and ct not in sec_topics:
+                sec_topics.append(ct)
+            if len(sec_topics) >= 2:
+                break
 
         return {
-            "primary_topic": top1["topic"],
+            "primary_topic": primary_topic,
             "secondary_topics": sec_topics,
+            "category": top1.get("category", ""),
             "shot_type": top1.get("shot_type", "medium"),
             "best_in_sec": best_in,
             "description": top1["description"],
             "tags": tags,
-            "top_score": round(float(sims[int(order[0])]), 4),
+            "top_score": round(float(raw_sims[best_idx]), 4),
+            "bank_version": self.bank_version,
             "model_used": f"CLIP-ONNX ({self.active_provider.replace('ExecutionProvider', '')})",
         }
 

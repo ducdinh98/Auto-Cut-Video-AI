@@ -3,8 +3,309 @@ import sys
 import json
 import uuid
 import time
+import subprocess
 import urllib.parse
 from datetime import datetime
+
+_AUDIO_EXTENSIONS = (".mp3", ".wav", ".m4a", ".flac", ".aac", ".ogg", ".wma", ".opus", ".aiff")
+
+
+def _probe_media_dims_and_dur(fp, def_w=1920, def_h=1080, def_fps=30.0):
+    """Đo chính xác width, height, fps, duration, has_video của file media (bỏ qua ảnh bìa attached_pic)."""
+    w, h, fps, dur, has_video = 0, 0, float(def_fps or 30.0), 0.0, False
+    if not fp or not os.path.exists(fp):
+        return {"width": def_w, "height": def_h, "fps": fps, "duration": 10.0, "has_video": False}
+    is_audio_ext = str(fp).lower().endswith(_AUDIO_EXTENSIONS)
+    try:
+        cmd = ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", fp]
+        res = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
+        if res.returncode == 0 and res.stdout:
+            data = json.loads(res.stdout)
+            dur = float((data.get("format") or {}).get("duration") or 0.0)
+            if not is_audio_ext:
+                for s in data.get("streams", []):
+                    if s.get("codec_type") != "video":
+                        continue
+                    disp = s.get("disposition") or {}
+                    if disp.get("attached_pic") == 1:
+                        continue
+                    cname = str(s.get("codec_name") or "").lower()
+                    nb_frames = int(s.get("nb_frames") or 0) if str(s.get("nb_frames") or "").isdigit() else 0
+                    if cname in ("mjpeg", "png", "bmp", "webp", "gif") and nb_frames <= 1:
+                        continue
+                    sw = int(s.get("width") or 0)
+                    sh = int(s.get("height") or 0)
+                    if sw <= 0 or sh <= 0:
+                        continue
+                    rot = 0
+                    tags = s.get("tags") or {}
+                    if "rotate" in tags:
+                        try:
+                            rot = int(float(tags["rotate"]))
+                        except Exception:
+                            rot = 0
+                    if rot == 0:
+                        for sd in s.get("side_data_list") or []:
+                            if "rotation" in sd:
+                                try:
+                                    rot = int(float(sd["rotation"]))
+                                    break
+                                except Exception:
+                                    pass
+                    if abs(rot) in (90, 270):
+                        sw, sh = sh, sw
+                    w, h, has_video = sw, sh, True
+                    fr = s.get("avg_frame_rate") or s.get("r_frame_rate") or f"{def_fps}/1"
+                    if "/" in str(fr):
+                        num, den = str(fr).split("/", 1)
+                        try:
+                            if float(den) > 0 and float(num) > 0:
+                                fps = float(num) / float(den)
+                        except Exception:
+                            pass
+                    else:
+                        try:
+                            if float(fr) > 0:
+                                fps = float(fr)
+                        except Exception:
+                            pass
+                    if dur <= 0 and s.get("duration"):
+                        try:
+                            dur = float(s["duration"])
+                        except Exception:
+                            pass
+                    break
+    except Exception:
+        pass
+
+    if dur <= 0 or (not is_audio_ext and not has_video):
+        try:
+            import av
+            with av.open(fp) as c:
+                if dur <= 0 and c.duration:
+                    dur = float(c.duration / 1000000.0)
+                if not is_audio_ext and not has_video:
+                    for s in c.streams:
+                        if s.type != "video":
+                            continue
+                        disp = getattr(s, "disposition", None)
+                        if disp is not None:
+                            disp_val = getattr(disp, "value", disp if isinstance(disp, int) else 0)
+                            if ("attached_pic" in str(disp).lower()) or (isinstance(disp_val, int) and bool(disp_val & 0x0400)):
+                                continue
+                        cname = str(getattr(getattr(s, "codec_context", None), "name", "") or "").lower()
+                        if cname in ("mjpeg", "png", "bmp", "webp", "gif") and (getattr(s, "frames", 0) or 0) <= 1:
+                            continue
+                        if (s.width or 0) > 0 and (s.height or 0) > 0:
+                            w = int(s.width)
+                            h = int(s.height)
+                            fps = float(s.average_rate) if s.average_rate else fps
+                            has_video = True
+                            break
+        except Exception:
+            pass
+
+    return {
+        "width": w if w > 0 else def_w,
+        "height": h if h > 0 else def_h,
+        "fps": fps if fps > 0 else float(def_fps or 30.0),
+        "duration": dur if dur > 0 else 10.0,
+        "has_video": has_video,
+    }
+
+
+def _is_audio_only_source(video_path, metadata):
+    metadata = metadata or {}
+    if metadata.get("is_audio_only"):
+        return True
+    if str(video_path or "").lower().endswith(_AUDIO_EXTENSIONS):
+        return True
+    mw = int(metadata.get("width") or 0)
+    mh = int(metadata.get("height") or 0)
+    if mw <= 0 or mh <= 0:
+        return not _probe_media_dims_and_dur(video_path).get("has_video", False)
+    return False
+
+
+def _pick_dominant_canvas_from_infos(infos, def_w=1920, def_h=1080, def_fps=30.0):
+    valid = [
+        info for info in (infos or [])
+        if info.get("has_video") and int(info.get("width") or 0) > 0 and int(info.get("height") or 0) > 0
+    ]
+    if not valid:
+        return def_w, def_h, float(def_fps or 30.0)
+    n_port = sum(1 for x in valid if int(x["height"]) > int(x["width"]))
+    n_land = sum(1 for x in valid if int(x["width"]) > int(x["height"]))
+    if n_port > n_land:
+        pool = [x for x in valid if int(x["height"]) > int(x["width"])]
+    elif n_land > n_port:
+        pool = [x for x in valid if int(x["width"]) > int(x["height"])]
+    else:
+        pool = valid
+    counts = {}
+    for x in pool:
+        wh = (int(x["width"]), int(x["height"]))
+        counts[wh] = counts.get(wh, 0) + 1
+    best_w, best_h = max(counts.keys(), key=lambda wh: (counts[wh], wh[0] * wh[1]))
+    fps_vals = sorted([float(x.get("fps") or 30.0) for x in pool if float(x.get("fps") or 0) > 0])
+    med_fps = fps_vals[len(fps_vals) // 2] if fps_vals else float(def_fps or 30.0)
+    return best_w, best_h, med_fps
+
+
+def _resolve_canvas_from_brolls(broll_segments, broll_clips, def_w=1920, def_h=1080, def_fps=30.0):
+    cands = []
+    for b in (broll_segments or []):
+        p = b.get("path") if isinstance(b, dict) else None
+        if p and p not in cands:
+            cands.append(p)
+    for bc in (broll_clips or []):
+        p = bc.get("path") if isinstance(bc, dict) else str(bc)
+        if p and p not in cands:
+            cands.append(p)
+    infos = []
+    for p in cands:
+        if os.path.exists(p):
+            infos.append(_probe_media_dims_and_dur(p, def_w=def_w, def_h=def_h, def_fps=def_fps))
+    return _pick_dominant_canvas_from_infos(infos, def_w=def_w, def_h=def_h, def_fps=def_fps)
+
+
+def _prepare_mapped_brolls(broll_segments, keep_segments, total_seq_sec, is_audio_full=False, probe_cache=None):
+    """
+    Ánh xạ B-Roll sang thời gian sequence sau cắt lọc.
+    Khi is_audio_full=True, loại khe hở và bảo đảm phủ kín 100% [0.0, total_seq_sec].
+    """
+    if probe_cache is None:
+        probe_cache = {}
+    if not broll_segments or total_seq_sec <= 0.01:
+        return []
+
+    def _get_file_dur(path, raw_b=None):
+        if path in probe_cache and probe_cache[path].get("duration", 0) > 0:
+            return float(probe_cache[path]["duration"])
+        if raw_b and float(raw_b.get("file_duration") or 0) > 0:
+            fd = float(raw_b["file_duration"])
+            probe_cache[path] = {"duration": fd}
+            return fd
+        info = _probe_media_dims_and_dur(path)
+        probe_cache[path] = info
+        return float(info.get("duration") or 10.0)
+
+    min_dur = 0.005 if is_audio_full else 0.05
+    mapped = []
+    pool = []
+    for b in broll_segments:
+        bp = b.get("path")
+        if not bp or not os.path.exists(bp):
+            continue
+        if bp not in pool:
+            pool.append(bp)
+        orig_s = float(b.get("start", 0.0))
+        orig_e = float(b.get("end", orig_s))
+        base_in = float(b.get("broll_start", 0.0) or 0.0)
+        f_dur = max(0.2, _get_file_dur(bp, b))
+
+        if not keep_segments:
+            seq_s = max(0.0, min(total_seq_sec, orig_s))
+            seq_e = max(0.0, min(total_seq_sec, orig_e))
+            if seq_e - seq_s > min_dur:
+                src_in = max(0.0, min(base_in, max(0.0, f_dur - (seq_e - seq_s))))
+                mapped.append({"path": bp, "seq_start": seq_s, "seq_end": seq_e, "src_start": src_in, "file_dur": f_dur})
+        else:
+            for seg in keep_segments:
+                ks, ke = float(seg["start"]), float(seg["end"])
+                ov_s = max(orig_s, ks)
+                ov_e = min(orig_e, ke)
+                if ov_e - ov_s > min_dur:
+                    seq_s = map_time_to_sequence(ov_s, keep_segments)
+                    seq_e = map_time_to_sequence(ov_e, keep_segments)
+                    if seq_e - seq_s > min_dur:
+                        src_in = base_in + max(0.0, ov_s - orig_s)
+                        src_in = max(0.0, min(src_in, max(0.0, f_dur - (seq_e - seq_s))))
+                        mapped.append({"path": bp, "seq_start": seq_s, "seq_end": seq_e, "src_start": src_in, "file_dur": f_dur})
+
+    mapped.sort(key=lambda x: (x["seq_start"], x["seq_end"]))
+    deduped = []
+    prev_end = 0.0
+    for item in mapped:
+        if item["seq_start"] < prev_end:
+            shift = prev_end - item["seq_start"]
+            item["seq_start"] = prev_end
+            item["src_start"] += shift
+        if item["seq_end"] - item["seq_start"] <= min_dur:
+            continue
+        dur = item["seq_end"] - item["seq_start"]
+        item["src_start"] = max(0.0, min(item["src_start"], max(0.0, item["file_dur"] - dur)))
+        deduped.append(item)
+        prev_end = item["seq_end"]
+
+    if not is_audio_full or not pool:
+        return deduped
+
+    def _tile_seq_gap(gs, ge, prev_p, next_p):
+        out = []
+        cur = gs
+        cur_p = prev_p
+        iters = 0
+        max_iters = max(64, int((ge - gs) / 0.05) + 32)
+        while ge - cur > 0.005 and iters < max_iters:
+            iters += 1
+            rem = ge - cur
+            cands = [p for p in pool if p != cur_p] if len(pool) >= 2 else list(pool)
+            if next_p and rem <= 6.0 and len(cands) >= 2:
+                no_n = [p for p in cands if p != next_p]
+                if no_n:
+                    cands = no_n
+            chosen = cands[(iters - 1) % len(cands)]
+            fd = max(0.2, _get_file_dur(chosen))
+            seg_d = min(rem, fd, 5.0 if rem > 6.5 else rem)
+            if rem > 5.0 and (rem - 5.0) < 1.2 and rem <= fd:
+                seg_d = rem
+            seg_d = min(rem, max(0.05, seg_d)) if rem >= 0.05 else rem
+            out.append({"path": chosen, "seq_start": cur, "seq_end": cur + seg_d, "src_start": 0.0, "file_dur": fd})
+            cur += seg_d
+            cur_p = chosen
+        return out
+
+    filled = []
+    cursor = 0.0
+    for item in deduped:
+        gap = item["seq_start"] - cursor
+        if gap > 0.005:
+            prev_it = filled[-1] if filled else None
+            if gap <= 1.0 and prev_it is not None and (item["seq_start"] - prev_it["seq_start"]) <= prev_it["file_dur"] + 1e-6:
+                prev_it["seq_end"] = item["seq_start"]
+                prev_it["src_start"] = max(0.0, min(prev_it["src_start"], max(0.0, prev_it["file_dur"] - (prev_it["seq_end"] - prev_it["seq_start"]))))
+            elif gap <= 1.0 and (item["seq_end"] - cursor) <= item["file_dur"] + 1e-6:
+                item["src_start"] = max(0.0, item["src_start"] - gap)
+                item["seq_start"] = cursor
+            else:
+                filled.extend(_tile_seq_gap(cursor, item["seq_start"], prev_it["path"] if prev_it else None, item["path"]))
+        filled.append(item)
+        cursor = item["seq_end"]
+
+    if total_seq_sec - cursor > 0.005:
+        gap = total_seq_sec - cursor
+        prev_it = filled[-1] if filled else None
+        if gap <= 1.0 and prev_it is not None and (total_seq_sec - prev_it["seq_start"]) <= prev_it["file_dur"] + 1e-6:
+            prev_it["seq_end"] = total_seq_sec
+            prev_it["src_start"] = max(0.0, min(prev_it["src_start"], max(0.0, prev_it["file_dur"] - (prev_it["seq_end"] - prev_it["seq_start"]))))
+        else:
+            filled.extend(_tile_seq_gap(cursor, total_seq_sec, prev_it["path"] if prev_it else None, None))
+
+    if filled:
+        filled[0]["seq_start"] = 0.0
+        for k in range(len(filled) - 1):
+            filled[k]["seq_end"] = filled[k + 1]["seq_start"]
+        filled[-1]["seq_end"] = total_seq_sec
+        filled = [it for it in filled if it["seq_end"] - it["seq_start"] > 0.005]
+    return filled
 
 def seconds_to_timecode(seconds, fps=30):
     """Chuyển đổi giây sang định dạng Timecode chuẩn SMPTE: HH:MM:SS:FF."""
@@ -39,9 +340,21 @@ def generate_fcp7_xml(video_path, metadata, keep_segments, output_xml_path, brol
     """
     video_path = os.path.abspath(video_path)
     file_name = os.path.basename(video_path)
-    width = int(metadata.get("width") or 1080)
-    height = int(metadata.get("height") or 1920)
-    raw_fps = float(metadata.get("fps") or 30.0)
+    is_audio_only = _is_audio_only_source(video_path, metadata)
+    is_audio_full = any(bool(b.get("full_cover")) for b in (broll_segments or []))
+    broll_probe_cache = {}
+
+    width = int((metadata or {}).get("width") or 0)
+    height = int((metadata or {}).get("height") or 0)
+    raw_fps = float((metadata or {}).get("fps") or 30.0)
+    if is_audio_only and not (
+        (metadata or {}).get("resolution_source") == "broll" and width > 0 and height > 0
+    ):
+        width, height, raw_fps = _resolve_canvas_from_brolls(broll_segments, broll_clips, def_w=1920, def_h=1080, def_fps=raw_fps)
+    if width <= 0:
+        width = 1080
+    if height <= 0:
+        height = 1920
     fps = int(round(raw_fps))
     if fps <= 0:
         fps = 30
@@ -83,7 +396,46 @@ def generate_fcp7_xml(video_path, metadata, keep_segments, output_xml_path, brol
         clip_id_v = f"clipitem-v-{idx + 1}"
         clip_id_a1 = f"clipitem-a1-{idx + 1}"
 
-        file_elem = f"""                <file id="{file_id}">
+        if is_audio_only:
+            audio_file_ref = f"""                <file id="{file_id}">
+                  <name>{file_name}</name>
+                  <pathurl>{path_url}</pathurl>
+                  <rate>
+                    <timebase>{fps}</timebase>
+                    <ntsc>FALSE</ntsc>
+                  </rate>
+                  <duration>{src_total_frames}</duration>
+                  <media>
+                    <audio>
+                      <samplecharacteristics>
+                        <depth>16</depth>
+                        <samplerate>48000</samplerate>
+                      </samplecharacteristics>
+                      <channelcount>2</channelcount>
+                    </audio>
+                  </media>
+                </file>""" if idx == 0 else f'            <file id="{file_id}"/>'
+
+            a1_item = f"""          <clipitem id="{clip_id_a1}">
+            <name>{file_name}</name>
+            <duration>{src_total_frames}</duration>
+            <rate>
+              <timebase>{fps}</timebase>
+              <ntsc>FALSE</ntsc>
+            </rate>
+            <start>{tl_start}</start>
+            <end>{tl_end}</end>
+            <in>{in_frame}</in>
+            <out>{out_frame}</out>
+{audio_file_ref}
+            <sourcetrack>
+              <mediatype>audio</mediatype>
+              <trackindex>1</trackindex>
+            </sourcetrack>
+          </clipitem>"""
+            clip_items_audio.append(a1_item)
+        else:
+            file_elem = f"""                <file id="{file_id}">
                   <name>{file_name}</name>
                   <pathurl>{path_url}</pathurl>
                   <rate>
@@ -108,7 +460,7 @@ def generate_fcp7_xml(video_path, metadata, keep_segments, output_xml_path, brol
                   </media>
                 </file>"""
 
-        v_item = f"""          <clipitem id="{clip_id_v}">
+            v_item = f"""          <clipitem id="{clip_id_v}">
             <name>{file_name}</name>
             <duration>{src_total_frames}</duration>
             <rate>
@@ -121,9 +473,9 @@ def generate_fcp7_xml(video_path, metadata, keep_segments, output_xml_path, brol
             <out>{out_frame}</out>
 {file_elem}
           </clipitem>"""
-        clip_items_video.append(v_item)
+            clip_items_video.append(v_item)
 
-        a1_item = f"""          <clipitem id="{clip_id_a1}">
+            a1_item = f"""          <clipitem id="{clip_id_a1}">
             <name>{file_name}</name>
             <duration>{src_total_frames}</duration>
             <rate>
@@ -140,32 +492,48 @@ def generate_fcp7_xml(video_path, metadata, keep_segments, output_xml_path, brol
               <trackindex>1</trackindex>
             </sourcetrack>
           </clipitem>"""
-        clip_items_audio.append(a1_item)
+            clip_items_audio.append(a1_item)
 
     broll_track_xml = ""
     if broll_segments:
-        broll_clips = []
-        for b_idx, b in enumerate(broll_segments):
-            b_path = b.get("path")
-            if not b_path or not os.path.exists(b_path):
-                continue
+        prepared_brolls = _prepare_mapped_brolls(
+            broll_segments,
+            keep_segments,
+            total_seq_frames / float(fps),
+            is_audio_full=is_audio_full,
+            probe_cache=broll_probe_cache,
+        )
+        broll_clips_xml = []
+        prev_tl_end = 0
+        n_pb = len(prepared_brolls)
+        for b_idx, b in enumerate(prepared_brolls):
+            b_path = b["path"]
             b_name = os.path.basename(b_path)
             b_clean = b_path.replace("\\", "/")
             b_encoded = urllib.parse.quote(b_clean, safe="/:")
             b_url = f"file://localhost/{b_encoded}"
             b_id = f"file-broll-{b_idx + 1}"
-            
-            b_s = map_time_to_sequence(float(b.get("start", 0)), keep_segments)
-            b_e = map_time_to_sequence(float(b.get("end", 0)), keep_segments)
-            if b_e - b_s <= 0.05:
-                continue
-            
-            b_tl_start = int(round(b_s * fps))
-            b_tl_end = int(round(b_e * fps))
+
+            if is_audio_full:
+                b_tl_start = prev_tl_end
+                if b_idx == n_pb - 1:
+                    b_tl_end = max(b_tl_start + 1, total_seq_frames)
+                else:
+                    b_tl_end = int(round(b["seq_end"] * fps))
+                if b_tl_end <= b_tl_start:
+                    continue
+                prev_tl_end = b_tl_end
+            else:
+                b_tl_start = int(round(b["seq_start"] * fps))
+                b_tl_end = int(round(b["seq_end"] * fps))
+                if b_tl_end <= b_tl_start:
+                    continue
+
             b_dur_frames = b_tl_end - b_tl_start
-            b_in = int(round(float(b.get("broll_start", 0)) * fps))
+            b_src_total = max(b_dur_frames, int(round(float(b.get("file_dur", 10.0)) * fps)))
+            b_in = int(round(float(b.get("src_start", 0.0)) * fps))
+            b_in = max(0, min(b_in, max(0, b_src_total - b_dur_frames)))
             b_out = b_in + b_dur_frames
-            b_src_total = max(b_out, int(round(float(b.get("duration", 10.0)) * fps)))
 
             b_item = f"""          <clipitem id="clipitem-broll-{b_idx + 1}">
             <name>{b_name}</name>
@@ -196,11 +564,18 @@ def generate_fcp7_xml(video_path, metadata, keep_segments, output_xml_path, brol
               </media>
             </file>
           </clipitem>"""
-            broll_clips.append(b_item)
-        if broll_clips:
+            broll_clips_xml.append(b_item)
+        if broll_clips_xml:
             broll_track_xml = f"""        <track>
-{chr(10).join(broll_clips)}
+{chr(10).join(broll_clips_xml)}
         </track>"""
+
+    video_tracks_xml = broll_track_xml if (is_audio_only and broll_track_xml) else (
+        f"""        <track>
+{chr(10).join(clip_items_video)}
+        </track>
+{broll_track_xml}"""
+    )
 
     xml_content = f"""<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE xmeml>
@@ -234,10 +609,7 @@ def generate_fcp7_xml(video_path, metadata, keep_segments, output_xml_path, brol
             <pixelaspectratio>square</pixelaspectratio>
           </samplecharacteristics>
         </format>
-        <track>
-{chr(10).join(clip_items_video)}
-        </track>
-{broll_track_xml}
+{video_tracks_xml}
       </video>
       <audio>
         <format>
@@ -307,10 +679,21 @@ def generate_capcut_draft(video_path, metadata, keep_segments, words=None, custo
     video_path = os.path.abspath(video_path)
     video_url = video_path.replace("\\", "/")
     file_name = os.path.basename(video_path)
+    is_audio_only = _is_audio_only_source(video_path, metadata)
+    is_audio_full = any(bool(b.get("full_cover")) for b in (broll_segments or []))
+    broll_probe_cache = {}
 
-    width = int(metadata.get("width") or 1920)
-    height = int(metadata.get("height") or 1080)
-    raw_fps = float(metadata.get("fps") or 30.0)
+    width = int((metadata or {}).get("width") or 0)
+    height = int((metadata or {}).get("height") or 0)
+    raw_fps = float((metadata or {}).get("fps") or 30.0)
+    if is_audio_only and not (
+        (metadata or {}).get("resolution_source") == "broll" and width > 0 and height > 0
+    ):
+        width, height, raw_fps = _resolve_canvas_from_brolls(broll_segments, broll_clips, def_w=1920, def_h=1080, def_fps=raw_fps)
+    if width <= 0:
+        width = 1920
+    if height <= 0:
+        height = 1080
     fps = raw_fps if raw_fps > 0 else 30.0
     duration_sec = float(metadata.get("duration") or 0.0)
     if duration_sec <= 0:
@@ -564,77 +947,98 @@ def generate_capcut_draft(video_path, metadata, keep_segments, words=None, custo
 
     # B-Roll Tracks
     broll_materials_created = {}
+    broll_material_durs_us = {}
     if broll_segments:
+        prepared_brolls = _prepare_mapped_brolls(
+            broll_segments,
+            keep_segments,
+            total_target_us / 1000000.0,
+            is_audio_full=is_audio_full,
+            probe_cache=broll_probe_cache,
+        )
         broll_segments_capcut = []
-        for b in broll_segments:
-            b_path = b.get("path")
-            if not b_path or not os.path.exists(b_path):
-                continue
+        prev_end_us = 0
+        n_pb = len(prepared_brolls)
+        for b_idx, b in enumerate(prepared_brolls):
+            b_path = b["path"]
             b_url = os.path.abspath(b_path).replace("\\", "/")
             b_name = os.path.basename(b_path)
             b_mat_id = broll_materials_created.get(b_path)
+            file_dur_us = broll_material_durs_us.get(b_path)
             if not b_mat_id:
                 b_mat_id = str(uuid.uuid4()).upper()
                 broll_materials_created[b_path] = b_mat_id
-            b_dur_us = int(round(float(b.get("duration", 10.0)) * 1000000))
+                file_dur_us = max(100000, int(round(float(b.get("file_dur", 10.0)) * 1000000)))
+                broll_material_durs_us[b_path] = file_dur_us
 
-            materials['videos'].append({
-                "audio_fade": None,
-                "cartoon_path": "",
-                "category_id": "",
-                "category_name": "local",
-                "check_flag": 63487,
-                "crop": {"lower_left_x": 0.0, "lower_left_y": 1.0, "lower_right_x": 1.0, "lower_right_y": 1.0, "upper_left_x": 0.0, "upper_left_y": 0.0, "upper_right_x": 1.0, "upper_right_y": 0.0},
-                "crop_ratio": "free",
-                "crop_scale": 1.0,
-                "duration": b_dur_us,
-                "extra_type_option": 0,
-                "formula_id": "",
-                "freeze": None,
-                "has_audio": False,
-                "height": height,
-                "id": b_mat_id,
-                "intensifies_audio_path": "",
-                "intensifies_path": "",
-                "is_clould": False,
-                "is_copyright": False,
-                "is_text_edit_overdub": False,
-                "is_unified_beauty_mode": False,
-                "local_id": "",
-                "local_material_id": str(uuid.uuid4()),
-                "material_id": "",
-                "material_name": b_name,
-                "material_url": "",
-                "matting": {"enable_matting_stroke": False, "expansion": 0, "feather": 0, "flag": 0, "has_use_quick_brush": False, "has_use_quick_eraser": False, "interactiveTime": [], "is_clould": False, "mask_video_path": "", "path": "", "reverse": False, "strokes": []},
-                "media_path": "",
-                "object_locked": None,
-                "origin_material_id": "",
-                "path": b_url,
-                "picture_from": "none",
-                "picture_set_category_id": "",
-                "picture_set_category_name": "",
-                "request_id": "",
-                "reverse_intensifies_path": "",
-                "reverse_path": "",
-                "smart_motion": None,
-                "source": 0,
-                "source_platform": 0,
-                "stable": {"matrix_path": "", "stable_level": 0, "time_range": {"duration": 0, "start": 0}},
-                "team_id": "",
-                "type": "video",
-                "video_algorithm": {"ai_background_configs": [], "ai_expression_driven": None, "ai_in_painting_config": [], "ai_motion_driven": None, "aigc_generate": None, "aigc_generate_list": [], "algorithms": [], "complement_frame_config": None, "deflicker": None, "gameplay_configs": [], "motion_blur_config": None, "mouth_shape_driver": None, "noise_reduction": None, "path": "", "quality_enhance": None, "skip_algorithm_index": [], "smart_complement_frame": None, "super_resolution": None, "time_range": None},
-                "width": width
-            })
+                materials['videos'].append({
+                    "audio_fade": None,
+                    "cartoon_path": "",
+                    "category_id": "",
+                    "category_name": "local",
+                    "check_flag": 63487,
+                    "crop": {"lower_left_x": 0.0, "lower_left_y": 1.0, "lower_right_x": 1.0, "lower_right_y": 1.0, "upper_left_x": 0.0, "upper_left_y": 0.0, "upper_right_x": 1.0, "upper_right_y": 0.0},
+                    "crop_ratio": "free",
+                    "crop_scale": 1.0,
+                    "duration": file_dur_us,
+                    "extra_type_option": 0,
+                    "formula_id": "",
+                    "freeze": None,
+                    "has_audio": False,
+                    "height": height,
+                    "id": b_mat_id,
+                    "intensifies_audio_path": "",
+                    "intensifies_path": "",
+                    "is_clould": False,
+                    "is_copyright": False,
+                    "is_text_edit_overdub": False,
+                    "is_unified_beauty_mode": False,
+                    "local_id": "",
+                    "local_material_id": str(uuid.uuid4()),
+                    "material_id": "",
+                    "material_name": b_name,
+                    "material_url": "",
+                    "matting": {"enable_matting_stroke": False, "expansion": 0, "feather": 0, "flag": 0, "has_use_quick_brush": False, "has_use_quick_eraser": False, "interactiveTime": [], "is_clould": False, "mask_video_path": "", "path": "", "reverse": False, "strokes": []},
+                    "media_path": "",
+                    "object_locked": None,
+                    "origin_material_id": "",
+                    "path": b_url,
+                    "picture_from": "none",
+                    "picture_set_category_id": "",
+                    "picture_set_category_name": "",
+                    "request_id": "",
+                    "reverse_intensifies_path": "",
+                    "reverse_path": "",
+                    "smart_motion": None,
+                    "source": 0,
+                    "source_platform": 0,
+                    "stable": {"matrix_path": "", "stable_level": 0, "time_range": {"duration": 0, "start": 0}},
+                    "team_id": "",
+                    "type": "video",
+                    "video_algorithm": {"ai_background_configs": [], "ai_expression_driven": None, "ai_in_painting_config": [], "ai_motion_driven": None, "aigc_generate": None, "aigc_generate_list": [], "algorithms": [], "complement_frame_config": None, "deflicker": None, "gameplay_configs": [], "motion_blur_config": None, "mouth_shape_driver": None, "noise_reduction": None, "path": "", "quality_enhance": None, "skip_algorithm_index": [], "smart_complement_frame": None, "super_resolution": None, "time_range": None},
+                    "width": width
+                })
 
-            b_s = map_time_to_sequence(float(b.get("start", 0)), keep_segments)
-            b_e = map_time_to_sequence(float(b.get("end", 0)), keep_segments)
-            b_place_dur = b_e - b_s
-            if b_place_dur <= 0.05:
-                continue
+            if is_audio_full:
+                b_start_us = prev_end_us
+                if b_idx == n_pb - 1:
+                    b_end_us = max(b_start_us + 1000, total_target_us)
+                else:
+                    b_end_us = int(round(b["seq_end"] * 1000000))
+                b_dur_us_target = b_end_us - b_start_us
+                if b_dur_us_target <= 0:
+                    continue
+                prev_end_us = b_end_us
+            else:
+                b_start_us = int(round(b["seq_start"] * 1000000))
+                b_dur_us_target = int(round((b["seq_end"] - b["seq_start"]) * 1000000))
+                if b_dur_us_target <= 50000:
+                    continue
 
-            b_start_us = int(round(b_s * 1000000))
-            b_dur_us_target = int(round(b_place_dur * 1000000))
-            src_start_us = int(round(float(b.get("broll_start", 0)) * 1000000))
+            if b_dur_us_target > file_dur_us:
+                b_dur_us_target = file_dur_us
+            src_start_us = int(round(float(b.get("src_start", 0.0)) * 1000000))
+            src_start_us = max(0, min(src_start_us, max(0, file_dur_us - b_dur_us_target)))
 
             broll_segments_capcut.append({
                 "clip": {"alpha": 1.0, "flip": {"horizontal": False, "vertical": False}, "rotation": 0.0, "scale": {"x": 1.0, "y": 1.0}, "transform": {"x": 0.0, "y": 0.0}},
@@ -847,9 +1251,14 @@ cloud_last_modify_platform=windows
 
     # 3. Trích xuất thumbnail video làm draft_cover.jpg
     cover_path = os.path.join(draft_folder, "draft_cover.jpg")
+    cover_src = video_path
+    if is_audio_only and broll_segments:
+        first_b = next((b.get("path") for b in broll_segments if b.get("path") and os.path.exists(b.get("path"))), None)
+        if first_b:
+            cover_src = first_b
     try:
         subprocess.run([
-            "ffmpeg", "-y", "-ss", "1.0", "-i", video_path, "-frames:v", "1", "-q:v", "2", cover_path
+            "ffmpeg", "-y", "-ss", "1.0", "-i", cover_src, "-frames:v", "1", "-q:v", "2", cover_path
         ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except Exception:
         pass
@@ -890,13 +1299,15 @@ cloud_last_modify_platform=windows
     ]
 
     if broll_segments:
+        meta_broll_added = set()
         for b in broll_segments:
             b_p = b.get("path")
-            if b_p and os.path.exists(b_p):
+            if b_p and b_p not in meta_broll_added and os.path.exists(b_p):
+                meta_broll_added.add(b_p)
                 b_url = os.path.abspath(b_p).replace("\\", "/")
                 b_name = os.path.basename(b_p)
                 b_mat_id = broll_materials_created.get(b_p, str(uuid.uuid4()).upper())
-                b_dur = int(round(float(b.get("duration", 10.0)) * 1000000))
+                b_dur = broll_material_durs_us.get(b_p) or int(round(float(b.get("file_duration") or b.get("duration") or 10.0) * 1000000))
                 meta_materials[0]["value"].append({
                     "ai_group_type": "",
                     "create_time": int(time.time()),
@@ -1153,28 +1564,50 @@ def probe_filmora_media(fp, def_w=1920, def_h=1080, def_fps=30):
     v_codec = "h264"
     a_rate = 48000
     a_channels = 2
+    has_video = False
+    is_audio_ext = str(fp or "").lower().endswith(_AUDIO_EXTENSIONS)
     if os.path.exists(fp):
         try:
-            import subprocess
             cmd = ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", fp]
-            res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8")
+            res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
+                                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
             data = json.loads(res.stdout)
             dur = float(data.get("format", {}).get("duration") or dur)
-            for s in data.get("streams", []):
-                if s.get("codec_type") == "video":
-                    cname = s.get("codec_name", "").lower()
-                    if cname == "mjpeg" and int(s.get("nb_frames") or 1) <= 1:
-                        continue
-                    w = int(s.get("width") or w)
-                    h = int(s.get("height") or h)
-                    v_codec = cname
-                    fr = s.get("avg_frame_rate", f"{def_fps}/1")
-                    if "/" in fr:
-                        num, den = fr.split("/")
-                        fps = float(num) / float(den) if float(den) > 0 else float(def_fps)
-                    else:
-                        fps = float(fr)
-                    break
+            if not is_audio_ext:
+                for s in data.get("streams", []):
+                    if s.get("codec_type") == "video":
+                        disp = s.get("disposition") or {}
+                        if disp.get("attached_pic") == 1:
+                            continue
+                        cname = s.get("codec_name", "").lower()
+                        if cname in ("mjpeg", "png", "bmp", "webp", "gif") and int(s.get("nb_frames") or 1) <= 1:
+                            continue
+                        sw = int(s.get("width") or 0)
+                        sh = int(s.get("height") or 0)
+                        if sw <= 0 or sh <= 0:
+                            continue
+                        rot = 0
+                        tags = s.get("tags") or {}
+                        if "rotate" in tags:
+                            try: rot = int(float(tags["rotate"]))
+                            except Exception: rot = 0
+                        if rot == 0:
+                            for sd in s.get("side_data_list") or []:
+                                if "rotation" in sd:
+                                    try: rot = int(float(sd["rotation"])); break
+                                    except Exception: pass
+                        if abs(rot) in (90, 270):
+                            sw, sh = sh, sw
+                        w, h = sw, sh
+                        v_codec = cname
+                        has_video = True
+                        fr = s.get("avg_frame_rate", f"{def_fps}/1")
+                        if "/" in fr:
+                            num, den = fr.split("/")
+                            fps = float(num) / float(den) if float(den) > 0 else float(def_fps)
+                        else:
+                            fps = float(fr)
+                        break
             for s in data.get("streams", []):
                 if s.get("codec_type") == "audio":
                     a_rate = int(s.get("sample_rate") or 48000)
@@ -1197,6 +1630,7 @@ def probe_filmora_media(fp, def_w=1920, def_h=1080, def_fps=30):
 
     return {
         "width": w, "height": h, "fps": fps, "duration": dur,
+        "has_video": has_video,
         "codec": v_codec, "vid_fourcc": vid_fourcc,
         "container_fourcc": container_fourcc,
         "sample_rate": a_rate, "channels": a_channels
@@ -1350,8 +1784,26 @@ def generate_filmora_project(video_path, metadata, keep_segments, output_wfp_pat
                 bc_info["res_uuid"] = str(uuid.uuid4())
                 broll_info_cache[bcp] = bc_info
 
+    is_audio_full = any(bool(b.get("full_cover")) for b in (broll_segments or []))
+    if not main_info.get("has_video"):
+        meta_w = int((metadata or {}).get("width") or 0)
+        meta_h = int((metadata or {}).get("height") or 0)
+        meta_fps = float((metadata or {}).get("fps") or 0.0)
+        if (metadata or {}).get("resolution_source") == "broll" and meta_w > 0 and meta_h > 0:
+            main_w = meta_w
+            main_h = meta_h
+            if meta_fps > 0:
+                main_fps = meta_fps
+        elif broll_info_cache:
+            main_w, main_h, main_fps = _pick_dominant_canvas_from_infos(
+                list(broll_info_cache.values()), def_w=main_w, def_h=main_h, def_fps=main_fps
+            )
+        if broll_info_cache:
+            main_thumb_bytes = next((bi["thumb"] for bi in broll_info_cache.values() if bi.get("thumb")), main_thumb_bytes)
+
     template_candidates = [
         os.path.join(os.path.dirname(os.path.abspath(__file__)), "filmora_template.wfp"),
+        r"C:\Program Files\Auto Cut Video AI\resources\src\backend\filmora_template.wfp",
         r"F:\Work\2024\Youtube\Redmi Note 17 4G\Test_Filmora_LenTest.wfp",
         r"F:\Work\2024\Youtube\iPhone 20\iPhone 20.wfp"
     ]
@@ -1548,13 +2000,23 @@ def generate_filmora_project(video_path, metadata, keep_segments, output_wfp_pat
             ]
             new_a_clips.append(a_clip)
 
-        video_trk["clipList"] = new_v_clips
+        video_trk["clipList"] = [] if not main_info.get("has_video") else new_v_clips
         audio_trk["clipList"] = new_a_clips
 
         if broll_segments and broll_trk is not None:
+            filmora_probe_cache = {p: {"duration": bi["duration"]} for p, bi in broll_info_cache.items()}
+            prepared_brolls = _prepare_mapped_brolls(
+                broll_segments,
+                keep_segments,
+                cur_tl / 10000000.0,
+                is_audio_full=is_audio_full,
+                probe_cache=filmora_probe_cache,
+            )
             new_b_clips = []
-            for b in broll_segments:
-                bp = b.get("path")
+            prev_tl_end = 0
+            n_pb = len(prepared_brolls)
+            for b_idx, b in enumerate(prepared_brolls):
+                bp = b["path"]
                 if not bp or bp not in broll_info_cache:
                     continue
                 b_meta = broll_info_cache[bp]
@@ -1626,15 +2088,25 @@ def generate_filmora_project(video_path, metadata, keep_segments, output_wfp_pat
                         "videoStreamCount": 1
                     })
 
-                b_s = map_time_to_sequence(float(b.get("start", 0)), keep_segments)
-                b_e = map_time_to_sequence(float(b.get("end", 0)), keep_segments)
-                b_place_dur = b_e - b_s
-                if b_place_dur <= 0.05: continue
+                if is_audio_full:
+                    b_tl_begin = prev_tl_end
+                    if b_idx == n_pb - 1:
+                        b_tl_end = max(b_tl_begin + 1000, cur_tl)
+                    else:
+                        b_tl_end = int(round(b["seq_end"] * 10000000))
+                    if b_tl_end <= b_tl_begin:
+                        continue
+                    prev_tl_end = b_tl_end
+                else:
+                    b_tl_begin = int(round(b["seq_start"] * 10000000))
+                    b_tl_end = int(round(b["seq_end"] * 10000000))
+                    if b_tl_end <= b_tl_begin:
+                        continue
 
-                b_tl_begin = int(round(b_s * 10000000))
-                b_tl_end = int(round(b_e * 10000000))
-                b_src_in = int(round(float(b.get("broll_start", 0)) * 10000000))
-                b_src_out = b_src_in + (b_tl_end - b_tl_begin)
+                dur_100ns = b_tl_end - b_tl_begin
+                b_src_in = int(round(float(b.get("src_start", 0.0)) * 10000000))
+                b_src_in = max(0, min(b_src_in, max(0, b_dur_100ns - dur_100ns)))
+                b_src_out = b_src_in + dur_100ns
                 b_in_sec = b_src_in / 10000000.0
                 b_out_sec = b_src_out / 10000000.0
 

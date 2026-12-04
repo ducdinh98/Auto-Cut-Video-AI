@@ -17,6 +17,27 @@ from proofread_processor import HOTWORDS_TECH_VI, apply_local_phonetic_fixes
 
 warnings.filterwarnings("ignore")
 
+_AUDIO_EXTENSIONS = (".mp3", ".wav", ".m4a", ".flac", ".aac", ".ogg", ".wma", ".opus", ".aiff")
+
+
+def _find_real_video_stream(container, file_path=""):
+    """Tìm video stream thực (bỏ qua file audio và ảnh bìa attached_pic nhúng trong MP3/M4A/FLAC)."""
+    if file_path and str(file_path).lower().endswith(_AUDIO_EXTENSIONS):
+        return None
+    for s in container.streams:
+        if getattr(s, "type", None) != "video":
+            continue
+        disp = getattr(s, "disposition", None)
+        if disp is not None:
+            disp_val = getattr(disp, "value", disp if isinstance(disp, int) else 0)
+            if ("attached_pic" in str(disp).lower()) or (isinstance(disp_val, int) and bool(disp_val & 0x0400)):
+                continue
+        cname = str(getattr(getattr(s, "codec_context", None), "name", "") or "").lower()
+        if cname in ("mjpeg", "png", "bmp", "webp", "gif") and (getattr(s, "frames", 0) or 0) <= 1:
+            continue
+        return s
+    return None
+
 HALLUCINATION_PHRASES = (
     "hãy subscribe",
     "đăng ký kênh",
@@ -732,7 +753,7 @@ class AudioProcessor:
                 w["id"] = f"w_{i}"
 
         with av.open(video_path) as container:
-            video_stream = next((s for s in container.streams if s.type == "video"), None)
+            video_stream = _find_real_video_stream(container, video_path)
             audio_stream = next((s for s in container.streams if s.type == "audio"), None)
             real_dur = container.duration / 1000000.0 if container.duration else total_duration
             metadata = {
